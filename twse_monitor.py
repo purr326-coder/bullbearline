@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（即時版 v3）
+"""盤中多空力道監控表（V5.0 股票智慧搜尋＋台指期日夜盤監控版）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -9,6 +9,8 @@
   當日走勢：Yahoo 1 分鐘 → 證交所分鐘 → 鉅亨網 1 分鐘 → 櫃買中心日行情
 診斷：開啟 /diag?code=代號，可看到每個來源各自回了什麼、證交所現在是不是在冷卻
 """
+import datetime, math, unicodedata
+from html.parser import HTMLParser
 import json, os, re, sys, time, threading, webbrowser, urllib.request, urllib.error, http.client, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urlencode
@@ -112,6 +114,8 @@ def clean_code(code):
     c = (code or "").strip()
     if not c:
         return "0000"
+    if c.upper() in ("TXFF", "WTXP&"):
+        return c.upper()
     if not re.fullmatch(r"[0-9A-Za-z]{1,10}", c):
         raise ValueError("代號格式不符：%s" % c[:12])
     return c
@@ -533,14 +537,17 @@ def tpex_hist(code):
 
 # ---------------------------------------------------------------- 中文股名（背景載入，不擋請求）
 NAME_SOURCES = [
+    "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_R",
+    "https://www.tpex.org.tw/openapi/v1/tpex_esb_latest_statistics",
     "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",                    # 上市公司基本資料
     "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",           # 上市證券日成交（含 ETF）
     "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",                 # 上櫃公司基本資料
     "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",  # 上櫃行情（含 ETF）
 ]
-CODE_KEYS = ("公司代號", "Code", "SecuritiesCompanyCode", "CompanyCode")
-NAME_KEYS = ("公司簡稱", "Name", "CompanyAbbreviation", "CompanyName", "公司名稱")
+CODE_KEYS = ("公司代號", "Code", "SecuritiesCompanyCode", "CompanyCode", "SecuritiesCode", "股票代號", "證券代號")
+NAME_KEYS = ("公司簡稱", "Name", "CompanyAbbreviation", "CompanyName", "公司名稱", "SecuritiesName", "股票名稱", "證券名稱")
 names = {}
+full_names = {}
 
 
 def load_names():
@@ -556,8 +563,10 @@ def load_names():
                 continue
             c = next((str(it[k]).strip() for k in CODE_KEYS if it.get(k)), None)
             n = next((str(it[k]).strip() for k in NAME_KEYS if it.get(k)), None)
-            if c and n and c.upper() not in names:
+            if c and n and re.fullmatch(r"[0-9A-Za-z]{2,10}", c):
                 names[c.upper()] = n
+                full = it.get("公司名稱") or it.get("CompanyName")
+                if full: full_names[c.upper()] = str(full)
 
 
 def names_worker():
@@ -733,6 +742,59 @@ def diag(code):
     return out
 
 
+
+FUTURES = {"TXFF": "台指期日盤", "WTXP&": "台指期夜盤"}
+ALIASES = {"0000": "加權指數", "OTC": "櫃買指數", **FUTURES}
+def search_names(q):
+    q = unicodedata.normalize("NFKC", q).strip().casefold()
+    pool = {**names.copy(), **ALIASES}
+    hits = [(c,n) for c,n in pool.items() if q and (q in c.casefold() or q in n.casefold() or q in full_names.get(c, "").casefold())]
+    hits.sort(key=lambda x: (q != x[0].casefold(), q != x[1].casefold(), not x[1].casefold().startswith(q), x[0]))
+    return {"items": [{"code":c,"name":n} for c,n in hits[:20]], "loaded":len(names)}
+
+def future_slot(epoch, code):
+    t = datetime.datetime.fromtimestamp(epoch, datetime.timezone(datetime.timedelta(hours=8)))
+    sec = t.hour*3600+t.minute*60+t.second
+    if code == "TXFF":
+        return (t.date().isoformat(), sec) if 31500 <= sec <= 49500 else None
+    if sec >= 54000: return t.date().isoformat(), sec
+    if sec <= 18000: return (t.date()-datetime.timedelta(days=1)).isoformat(), sec+86400
+    return None
+
+future_cache = TTLCache()
+future_lock = threading.Lock()
+def future_history(code):
+    # Explicit candidate only; reject mismatched instrument and missing OHLC.
+    with future_lock:
+        cached = future_cache.get(code, 15)
+        if cached is not _MISS: return cached
+        try:
+            data = http_json(YH + quote("WTX&", safe="") + "?interval=1m&range=5d&includePrePost=true", timeout=8)
+            r = data["chart"]["result"][0]
+            m = r["meta"]
+            if m.get("symbol") != "WTX&" or m.get("instrumentType") != "FUTURE": raise ValueError("商品身分未確認")
+            q = r["indicators"]["quote"][0]; groups = {}
+            for i,t in enumerate(r.get("timestamp", [])):
+                slot = future_slot(t,code)
+                if not slot: continue
+                h,l,c = (q[k][i] for k in ("high","low","close"))
+                if not all(isinstance(v,(int,float)) and math.isfinite(v) for v in (h,l,c)) or not 0<l<=c<=h: continue
+                day,sec=slot; groups.setdefault(day,{})[sec]={"s":sec,"h":h,"l":l,"c":c}
+            if not groups: raise ValueError("無符合時段的分鐘成交資料")
+            day=max(groups); bars=sorted(groups[day].values(),key=lambda b:b["s"])
+            # Never claim complete session extrema when opening minute is absent.
+            if bars[0]["s"] != (31500 if code=="TXFF" else 54000): raise ValueError("缺少開盤分鐘，無法確認當盤高低價")
+            result={"date":day,"bars":bars,"source":"Yahoo期貨分鐘（延遲未驗證）","cname":FUTURES[code],"prev":None,"note":"近月連續契約，換月及分鐘完整性尚未驗證"}
+        except Exception as e:
+            result={"error":"期貨分鐘來源未能驗證："+short(e)+"；不以現貨或日行情代替"}
+        future_cache.put(code,result); return result
+
+def future_quote(code):
+    h=future_history(code)
+    if "error" in h: return None,h["error"]
+    b=h["bars"]; last=b[-1]; sec=last["s"]
+    return {"c":code,"n":FUTURES[code],"z":fmt_px(last["c"]),"h":fmt_px(max(x["h"] for x in b)),"l":fmt_px(min(x["l"] for x in b)),"y":"-","t":hms(sec%86400),"s":sec,"d":h["date"].replace("-",""),"src":h["source"]}, h["note"]
+
 # ---------------------------------------------------------------- 網頁伺服器
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -751,17 +813,19 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path == "/search":
+            self._json(search_names(parse_qs(u.query).get("q", [""])[0][:80])); return
         if u.path in ("/api", "/hist", "/diag"):
             try:
                 code = clean_code(parse_qs(u.query).get("code", ["0000"])[0])
                 if u.path == "/api":
-                    q, note = get_quote(code)
+                    q, note = future_quote(code) if code in FUTURES else get_quote(code)
                     self._json({"error": note} if q is None else
                                {"msgArray": [q], "note": note, "src": q.get("src", "mis")})
                 elif u.path == "/hist":
-                    self._json(history(code))
+                    self._json(future_history(code) if code in FUTURES else history(code))
                 else:
-                    self._json(diag(code), indent=1)
+                    self._json(future_history(code) if code in FUTURES else diag(code), indent=1)
             except Exception as e:
                 self._json({"error": "%s" % e})
         else:
@@ -783,7 +847,7 @@ input,select,button{font-size:15px;padding:8px 10px;border-radius:8px;border:1px
 input,select{color-scheme:dark;background:#30343e;border-color:#626875;color:#f2f4f8}
 input::placeholder{color:#8f98ad}
 input:focus,select:focus{outline:none;border-color:#7d93d0}
-input{width:120px}
+input{width:100%;font-size:16px}.searchwrap{position:relative;flex:1;min-width:120px}#suggest{position:absolute;top:100%;left:0;right:0;z-index:10;background:#30343e;border:1px solid #626875;border-radius:8px;max-height:280px;overflow:auto}#suggest button{display:block;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid #626875;border-radius:0}.bar .kv{flex-basis:100%}
 button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .info{display:flex;gap:18px;flex-wrap:wrap;align-items:baseline;margin:8px 0}
 .name{font-size:20px;font-weight:700}
@@ -798,10 +862,10 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
 @media(max-width:600px){canvas{height:460px}}
 </style></head><body><div class="wrap">
 <div class="bar">
- <label>代號 <input id="code" value="0000" placeholder="0000 或 2330"></label>
+ <div class="searchwrap"><input id="code" autocomplete="off" aria-label="輸入股號或股名" placeholder="輸入股號或股名"><div id="suggest" hidden></div></div>
  <label>更新 <select id="iv"><option value="3000">3 秒</option><option value="5000" selected>5 秒</option></select></label>
  <button id="go">查詢</button>
- <span class="kv">0000＝加權指數；OTC＝櫃買指數；或輸入任一上市、上櫃、興櫃股票代號</span>
+ <span class="kv">0000 加權｜OTC 櫃買｜TXFF 日盤｜WTXP&amp; 夜盤</span>
 </div>
 <div class="info">
  <span class="name" id="nm">–</span><span class="px" id="px">–</span><span id="chg"></span>
@@ -823,7 +887,7 @@ function f(n,d){return isFinite(n)?n.toLocaleString("en-US",{minimumFractionDigi
 function secs(t){var p=(t||"").split(":");return p.length<3?null:(+p[0])*3600+(+p[1])*60+(+p[2])}
 function setMsg(s){$("msg").textContent=s||""}
 function p2(n){return(n<10?"0":"")+n}
-function fmtT(s){s=Math.floor(s);return p2(Math.floor(s/3600))+":"+p2(Math.floor(s%3600/60))+":"+p2(s%60)}
+function fmtT(s){s=Math.floor(s)%86400;return p2(Math.floor(s/3600))+":"+p2(Math.floor(s%3600/60))+":"+p2(s%60)}
 function todayStr(){var d=new Date(Date.now()+8*3600000);return d.getUTCFullYear()+"-"+p2(d.getUTCMonth()+1)+"-"+p2(d.getUTCDate())}
 function inSession(){var d=new Date(Date.now()+8*3600000),w=d.getUTCDay(),s=d.getUTCHours()*3600+d.getUTCMinutes()*60;return w>0&&w<6&&s>=8*3600+55*60&&s<=13*3600+35*60}
 function mkPt(s,p,hi,lo){var S=lo+(hi-lo)*0.618,W=lo+(hi-lo)*0.382;return{s:s,p:p,S:S,W:W,pw:hi>lo?((p-lo)/(hi-lo))*200-100:0,h:hi,l:lo}}
@@ -845,7 +909,7 @@ async function loadHist(my,g){try{var h=await request("/hist",my);if(g!==generat
  }catch(e){if(g===generation)setMsg("歷史走勢暫時無法取得")}}
 async function live(my,g){try{var j=await request("/api",my);if(g!==generation)return;
  if(j.error){setMsg(j.error+"；若有舊資料，僅供參考");return}
- var m=j.msgArray[0],d=m.d&&m.d.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3"),z=parseFloat(m.z),h=parseFloat(m.h),l=parseFloat(m.l),ts=secs(m.t);
+ var m=j.msgArray[0],d=m.d&&m.d.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3"),z=parseFloat(m.z),h=parseFloat(m.h),l=parseFloat(m.l),ts=m.s==null?secs(m.t):m.s;
  if(!d||!Number.isFinite(z)||!Number.isFinite(h)||!Number.isFinite(l)||ts==null||l>z||z>h){setMsg("等待有效成交及高低價");return}
  if(meta.d&&d<meta.d){setMsg("備援資料日期較舊，未覆蓋目前行情");return}
  if(meta.d!==d){series=[];meta.y=undefined;meta.d=d;cursor=null}
@@ -895,8 +959,8 @@ function draw(){
   g.strokeStyle="#5a1414";g.setLineDash([2,4]);g.lineWidth=1;
   for(var i=0;i<=8;i++){var yy=top+h1*i/8;g.beginPath();g.moveTo(L,yy);g.lineTo(L+pw,yy);g.stroke();
     g.fillStyle=i<4?"#ff4d5a":i>4?"#27c97a":"#e6e9f0";g.fillText(f(hi-(hi-lo)*i/8,0),L+pw+6,yy+4)}
-  [9,10,11,12,13].forEach(function(hh){var xx=X(hh*3600);g.beginPath();g.moveTo(xx,top);g.lineTo(xx,top+h1);g.moveTo(xx,y2);g.lineTo(xx,y2+h2);g.stroke();
-    g.fillStyle="#9099ad";g.fillText(hh+":00",hh===9?xx+2:xx-12,top+h1+14)});
+  (code==="TXFF"?[8.75,10,11,12,13.75]:code==="WTXP&"?[15,18,21,24,27,29]:[9,10,11,12,13]).forEach(function(hh){var xx=X(hh*3600);g.beginPath();g.moveTo(xx,top);g.lineTo(xx,top+h1);g.moveTo(xx,y2);g.lineTo(xx,y2+h2);g.stroke();
+    g.fillStyle="#9099ad";g.fillText(fmtT(hh*3600).slice(0,5),hh*3600===T0?xx+2:xx-12,top+h1+14)});
   g.setLineDash([]);
   g.strokeStyle="#7a1d1d";g.strokeRect(L,top,pw,h1);g.strokeRect(L,y2,pw,h2);
   // 昨收
@@ -929,8 +993,8 @@ function draw(){
     g.fillStyle=o.pw>=0?"#e02020":"#1fbf4a";g.fillRect(x-bw/2,hh>=0?mid-hh:mid,bw,Math.abs(hh)||1)});
   if(cursor!==null&&series.length){var t=T0+Math.max(0,Math.min(1,(cursor-L)/pw))*(T1-T0);var p=series.reduce((a,b)=>Math.abs(a.s-t)<=Math.abs(b.s-t)?a:b);var x=X(p.s),y=Y(p.p);g.strokeStyle="#aaaaaa";g.lineWidth=0.8;g.beginPath();g.moveTo(x,top);g.lineTo(x,y2+h2);g.moveTo(L,y);g.lineTo(L+pw,y);g.stroke();var bx=Math.max(L,Math.min(x+8,W-158)),by=top+8;g.fillStyle="#151a24";g.fillRect(bx,by,150,82);g.fillStyle="#ffffff";[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W)].forEach((v,i)=>g.fillText(v,bx+8,by+16+i*18));}
 }
-async function start(){
- var g=++generation;clearTimeout(timer);code=($("code").value.trim()||"0000").toUpperCase();var my=code;series=[];raw=[];cursor=null;meta={c:my};
+async function start(selected){
+ var g=++generation;clearTimeout(timer);code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];cursor=null;meta={c:my};
  ["px","sv","wv","pw"].forEach(i=>$(i).textContent="–");$("chg").textContent="";$("tm").textContent="";$("bd").textContent="等待資料";$("bd").className="badge b-no";$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");draw();
  async function poll(){await live(my,g);if(g===generation)timer=setTimeout(poll,+$("iv").value)}
  poll();loadHist(my,g);
@@ -938,11 +1002,15 @@ async function start(){
 var cv=$("cv");function locate(e){cursor=e.clientX-cv.getBoundingClientRect().left;draw()}
 cv.addEventListener("pointerdown",locate);cv.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"||e.buttons)locate(e)});cv.addEventListener("pointerleave",e=>{if(e.pointerType==="mouse"){cursor=null;draw()}});cv.addEventListener("dblclick",()=>{cursor=null;draw()});
 
-$("go").onclick=start;
-$("code").addEventListener("keydown",function(e){if(e.key==="Enter")start()});
+var searchGen=0, searchTimer=null;
+async function lookup(run){var q=$("code").value.trim(), id=++searchGen; if(!q){$("suggest").hidden=true;if(run)start("0000");return}try{var r=await fetch("/search?q="+encodeURIComponent(q));var j=await r.json();if(id!==searchGen)return;var a=j.items, exact=a.find(x=>x.code.toUpperCase()===q.toUpperCase()||x.name===q);if(run&&(exact||a.length===1)){choose(exact||a[0]);return}if(run&&/^[0-9A-Za-z]{1,10}$/.test(q)&&!a.length){start(q);return}var el=$("suggest");el.replaceChildren();el.hidden=false;a.forEach(x=>{var b=document.createElement("button");b.textContent=x.name+"  "+x.code;b.onclick=()=>choose(x);el.append(b)});if(!a.length)el.textContent=j.loaded?"找不到符合股名":"股名清單載入中，可先輸入股號";}catch(e){if(run)setMsg("搜尋連線失敗")}}
+function choose(x){++searchGen;clearTimeout(searchTimer);$("suggest").hidden=true;$("code").value=x.name+" "+x.code;start(x.code)}
+$("go").onclick=()=>{if($("code").value.endsWith(" "+code))start(code);else lookup(true)};
+$("code").addEventListener("input",()=>{++searchGen;clearTimeout(searchTimer);searchTimer=setTimeout(()=>lookup(false),180)});
+$("code").addEventListener("keydown",function(e){if(e.key==="Enter"){e.preventDefault();$("go").click()}if(e.key==="Escape")$("suggest").hidden=true});
 $("iv").onchange=function(){ };
 window.addEventListener("resize",draw);
-start();
+start("0000");
 </script></body></html>
 """
 
