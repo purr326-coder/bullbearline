@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.5 強弱關價＋傳統CDP）
+"""盤中多空力道監控表（V5.1.7 強弱關價三區＋傳統CDP三區）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1228,7 +1228,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.5","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.7","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1555,7 +1555,7 @@ function renderCDP(){
  $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=!enabled;
  ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
  $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
- $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；力道仍為當盤區間位置法 −100～100。":bullLegend;
+ $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；行情標籤依 NH／NL 分為偏多、區間震盪、偏空三區；AH／AL 仍為參考線，不預測漲跌。力道仍為當盤區間位置法 −100～100。":bullLegend;
 }
 async function ensureCDP(){
  if(indicatorMode!=="cdp"||!meta.d)return;
@@ -1567,7 +1567,7 @@ async function ensureCDP(){
  if(meta.contract)params.set("contract",meta.contract);
  if(meta.trade_date)params.set("trade_date",meta.trade_date);
  if(Number.isFinite(meta.y))params.set("prev",meta.y);
- renderCDP();
+ renderCDP();renderRegime(series.at(-1));
  try{
   var response=await fetch("/cdp?"+params.toString(),{cache:"no-store"}),v=await response.json();
   if(g!==generation||token!==cdpRequest||key!==cdpIdentity())return;
@@ -1575,7 +1575,7 @@ async function ensureCDP(){
   else if(v.code===code&&v.date===meta.d&&v.basis_date<meta.d&&(!meta.contract||v.contract===meta.contract)&&["AH","NH","NL","AL"].every(k=>Number.isFinite(v[k]))&&v.AH>=v.NH&&v.NH>=v.NL&&v.NL>=v.AL)cdpData=v;
   else cdpError="CDP 日期／數值未通過驗證";
  }catch(e){if(g===generation&&token===cdpRequest&&key===cdpIdentity())cdpError="前盤資料連線失敗"}
- finally{if(g===generation&&token===cdpRequest&&key===cdpIdentity()){cdpPending=false;renderCDP();draw()}}
+ finally{if(g===generation&&token===cdpRequest&&key===cdpIdentity()){cdpPending=false;renderCDP();renderRegime(series.at(-1));draw()}}
 }
 function switchMode(mode){indicatorMode=mode;renderCDP();refresh()}
 $("modeBull").onclick=()=>switchMode("bull");$("modeCDP").onclick=()=>switchMode("cdp");
@@ -1625,7 +1625,7 @@ async function live(my,g){try{
  stale=false;meta.quoteNote=j.note||"";showNotes();merge();refresh();
  }catch(e){if(g===generation){stale=true;setMsg("連線失敗，保留舊行情");refresh()}}}
 function showNotes(){setMsg([...new Set([meta.quoteNote,meta.histNote].filter(Boolean).flatMap(x=>x.split("；")).filter(Boolean))].join("；"))}
-function refresh(){if(series.length)render(series.at(-1));renderCDP();draw();ensureCDP()}
+function refresh(){if(series.length)render(series.at(-1));else renderRegime(null);renderCDP();draw();ensureCDP()}
 function exactIndexSource(s){return s==="twse_index5"||s==="tpex_index5"}
 function limitClass(price){
  var b=meta.priceLimits;
@@ -1645,13 +1645,36 @@ function render(p){
  $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=f(p.pw,0);
  $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知")+(meta.histSource&&meta.histSource!==meta.src?"｜走勢："+(sourceNames[meta.histSource]||meta.histSource):"");
  if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":meta.src==="taifex_ticks"?"｜盤後成交走勢":exactIndexSource(meta.histSource)?"｜官方盤後5秒":"");
- var b=$("bd");
- if(stale){b.className="badge b-no";b.textContent="行情暫停"}
- else if(p.h<=p.l){b.className="badge b-no";b.textContent="區間過小"}
- else if(p.p>p.S){b.className="badge b-up";b.textContent="多方行情"}
- else if(p.p<p.W){b.className="badge b-dn";b.textContent="空方行情"}
- else{b.className="badge b-mid";b.textContent="整理格局"}
- if(indicatorMode==="cdp"&&!stale)b.textContent="當盤："+b.textContent;
+ renderRegime(p);
+}
+// The selected indicator alone determines the regime label. No fallback from CDP
+// to strong/weak if the previous session's data has not yet been verified.
+function classifyRegime(p, mode, fixed, paused){
+ if(paused)return ["b-no","行情暫停"];
+ if(!p||!Number.isFinite(p.p))return ["b-no","等待資料"];
+ if(mode==="cdp"){
+   if(!fixed||!["AH","NH","NL","AL"].every(k=>Number.isFinite(fixed[k]))||
+      !(fixed.AH>=fixed.NH&&fixed.NH>=fixed.NL&&fixed.NL>=fixed.AL))
+     return ["b-no","CDP 待確認"];
+   if(fixed.AH===fixed.AL)return ["b-no","CDP 區間過小"];
+   // Three display regimes: merge beyond AH/AL into the adjacent region.
+   // NH and NL equality belongs to the central region.
+   if(p.p>fixed.NH)return ["b-up","偏多行情"];
+   if(p.p<fixed.NL)return ["b-dn","偏空行情"];
+   return ["b-mid","區間震盪"];
+ }
+ if(p.h<=p.l)return ["b-no","區間過小"];
+ if(p.p>p.S)return ["b-up","多方行情"];
+ if(p.p<p.W)return ["b-dn","空方行情"];
+ return ["b-mid","整理格局"];
+}
+function renderRegime(p){
+ var fixed=indicatorMode==="cdp"?activeCDP():null;
+ var [style,label]=classifyRegime(p,indicatorMode,fixed,stale);
+ var badge=$("bd");
+ badge.className="badge "+style;
+ badge.textContent=label;
+ badge.title=indicatorMode==="cdp"?"依前一交易日固定 CDP 的 NH／NL 分為三區；AH／AL 保留參考，力道仍由當盤高低價計算。":"依當盤強關 0.618／弱關 0.382 區間分類。";
 }
 function draw(){
   var cv=$("cv"),dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
