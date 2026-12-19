@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.7 強弱關價三區＋傳統CDP三區）
+"""盤中多空力道監控表（V5.1.8 手機查價線點空白關閉）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1228,7 +1228,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.7","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.8","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1760,8 +1760,41 @@ async function start(selected){
  var ticks=0;async function poll(){await live(my,g);if(g===generation){if(++ticks%6===0)loadHist(my,g);timer=setTimeout(poll,+$("iv").value)}}
  poll();loadHist(my,g);
 }
-var cv=$("cv");function locate(e){cursor=e.clientX-cv.getBoundingClientRect().left;draw()}
-cv.addEventListener("pointerdown",e=>{locate(e);try{cv.setPointerCapture(e.pointerId)}catch(_){}});cv.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"||e.buttons||cv.hasPointerCapture(e.pointerId))locate(e)});cv.addEventListener("pointerleave",e=>{if(e.pointerType==="mouse"){cursor=null;draw()}});cv.addEventListener("dblclick",()=>{cursor=null;draw()});
+var cv=$("cv"),touchQueryPointer=null;
+function locate(e){cursor=e.clientX-cv.getBoundingClientRect().left;draw()}
+function dismissCrosshair(){if(cursor!==null){cursor=null;draw()}}
+// Touch taps in the plot margins or the not-yet-traded part of the time axis
+// are blank taps. Give the edge of the actual series a small finger tolerance.
+function touchHasChartData(e){
+ if(!series.length)return false;
+ var rect=cv.getBoundingClientRect(),x=e.clientX-rect.left,y=e.clientY-rect.top;
+ var L=8,R=64,top=10,h1=Math.round(cv.clientHeight*.64),y2=top+h1+22,pw=cv.clientWidth-L-R;
+ if(pw<=0||x<L||x>L+pw||y<top||y>cv.clientHeight-8||(y>top+h1&&y<y2))return false;
+ function X(s){return L+Math.min(1,Math.max(0,(s-T0)/(T1-T0)))*pw}
+ return x>=X(series[0].s)-12&&x<=X(series.at(-1).s)+12;
+}
+cv.addEventListener("pointerdown",e=>{
+ if(e.pointerType==="touch"||e.pointerType==="pen"){
+   if(!touchHasChartData(e)){touchQueryPointer=null;dismissCrosshair();return}
+   touchQueryPointer=e.pointerId;
+ }
+ locate(e);try{cv.setPointerCapture(e.pointerId)}catch(_){}
+});
+cv.addEventListener("pointermove",e=>{
+ if(e.pointerType==="touch"||e.pointerType==="pen"){
+   if(touchQueryPointer===e.pointerId)locate(e);
+ }else if(e.pointerType==="mouse"||e.buttons||cv.hasPointerCapture(e.pointerId))locate(e);
+});
+cv.addEventListener("pointerup",e=>{if(touchQueryPointer===e.pointerId)touchQueryPointer=null});
+cv.addEventListener("pointercancel",e=>{if(touchQueryPointer===e.pointerId){touchQueryPointer=null;dismissCrosshair()}});
+cv.addEventListener("lostpointercapture",e=>{if(touchQueryPointer===e.pointerId)touchQueryPointer=null});
+cv.addEventListener("pointerleave",e=>{if(e.pointerType==="mouse")dismissCrosshair()});
+cv.addEventListener("dblclick",dismissCrosshair);
+// On mobile the tap is delivered to the element outside the canvas. Capture
+// at document level without cancelling the normal input/button action.
+document.addEventListener("pointerdown",e=>{
+ if(e.target!==cv){touchQueryPointer=null;dismissCrosshair()}
+},{capture:true,passive:true});
 
 var searchGen=0, searchTimer=null;
 async function lookup(run){var q=$("code").value.trim(), id=++searchGen; if(!q){$("suggest").hidden=true;return}try{var r=await fetch("/search?q="+encodeURIComponent(q));var j=await r.json();if(id!==searchGen)return;var a=j.items, exact=a.find(x=>x.code.toUpperCase()===q.toUpperCase()||x.name===q);if(run&&(exact||a.length===1)){choose(exact||a[0]);return}if(run&&/^[0-9A-Za-z]{1,10}$/.test(q)&&!a.length){start(q);return}var el=$("suggest");el.replaceChildren();el.hidden=false;a.forEach(x=>{var b=document.createElement("button");b.textContent=x.name+"  "+x.code;b.onclick=()=>choose(x);el.append(b)});if(!a.length)el.textContent=j.loaded?"找不到符合股名":"股名清單載入中，可先輸入股號";}catch(e){if(run)setMsg("搜尋連線失敗")}}
