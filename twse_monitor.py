@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1 官方優先＋期貨備援＋四關價）
+"""盤中多空力道監控表（V5.1.2 官方優先＋期貨備援＋四關價）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -649,7 +649,7 @@ def future_slot(epoch, code):
     if sec <= 18000: return (t.date()-datetime.timedelta(days=1)).isoformat(), sec+86400
     return None
 
-# ---------------- V5.1: validated, timestamp-aware sources ----------------
+# ---------------- V5.1.2: validated, timestamp-aware sources ----------------
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 MAX_AGE = 300
 WANTGOO = "https://www.wantgoo.com/investrue/"
@@ -792,10 +792,51 @@ def choose_history(code, seq, allow_closed=True):
         if bestkey is None or key<bestkey:best,bestkey=h,key
     return best
 
+def repair_index_opening(code,h):
+    """Cnyes index opening bucket sometimes includes the previous close.
+    Keep the raw minute data intact; reconstruct only the suspicious first
+    extreme from today's opening and close, explicitly labeling an estimate.
+    """
+    if kind(code) not in ("tse_index","otc_index") or h.get("source")!="cnyes":
+        return h
+    bars=h.get("bars") or []
+    if not bars or bars[0]["s"]!=32400:return h
+    b=bars[0]; prev=num(h.get("prev")); cl=b["c"]
+    if prev is None or prev<=0:return h
+    eq=lambda a,b: abs(a-b)<0.000001
+    low_ref=eq(b["l"],prev) and cl>prev
+    high_ref=eq(b["h"],prev) and cl<prev
+    if not (low_ref or high_ref):return h
+    try:q=mis_quote(code)
+    except Exception:q=None
+    op=None; verified=False
+    if q and to_ymd(q.get("d"))==h["date"].replace("-",""):
+        y=num(q.get("y"));o=num(q.get("o"))
+        if y is not None and not eq(y,prev):
+            return {**h,"note":"首根可能混入昨收，但兩來源昨收不一致，未校正，關價待核"}
+        if o is not None and o>0:
+            # If today's opening was actually at/beyond previous close, don't
+            # remove a potentially real extreme.
+            if (low_ref and o<=prev) or (high_ref and o>=prev):return h
+            if y is not None and eq(y,prev):op=o;verified=True
+    base=op if verified else cl
+    first=dict(b)
+    if low_ref:
+        first["l"]=min(base,cl);first["h"]=max(b["h"],base,cl)
+    else:
+        first["h"]=max(base,cl);first["l"]=min(b["l"],base,cl)
+    # Even with official opening, the exact minute extreme is not independently
+    # established by the opening print. Never describe reconstructed data as ticks.
+    note=("指數首根疑似混入昨收；依官方開盤與首根收盤重建（非逐筆驗證）"
+          if verified else "指數首根疑似混入昨收；缺官方開盤價，暫以首根收盤估算關價")
+    return {**h,"bars":[first,*bars[1:]],"note":note,"opening_adjusted":True,
+            "opening_verified":verified,"opening_raw":dict(b),"opening":op}
+
 def history(code):
     if code in FUTURES:return future_history(code)
     h=choose_history(code,candidates(code))
     if not h:return {"error":"無可用行情（盤中最多允許5分鐘，日行情不充作即時）"}
+    h=repair_index_opening(code,h)
     h=dict(h);h["cname"]=h.get("cname") or cname(code)
     return h
 
@@ -881,7 +922,7 @@ def parse_taifex_report(html,code):
     o,h,l,c=map(num,row[2:6])
     if not valid_ohlc(h,l,c):raise ValueError("期交所高低價異常")
     sec=49500 if code=="TXFF" else 104400
-    return {"date":day,"trade_date":td[1].replace("/","-"),"contract":row[1],"bars":[{"s":sec,"h":h,"l":l,"c":c}],"source":"taifex_daily","summary":{"o":o,"h":h,"l":l,"c":c},"cname":FUTURES[code],"prev":None,"note":"期交所盤後摘要；無分鐘走勢，不虛構極值時間"}
+    return {"date":day,"trade_date":td[1].replace("/","-"),"contract":row[1],"bars":[{"s":sec,"h":h,"l":l,"c":c}],"source":"taifex_daily","summary":{"o":o,"h":h,"l":l,"c":c},"cname":FUTURES[code],"prev":None,"note":"期交所盤後摘要（無分鐘走勢）"}
 
 def official_future_closed(code):
     # Use the public official daily report only when requested session has closed.
@@ -940,9 +981,16 @@ def future_history(code):
     if old and (not h or old["date"]>h["date"]):h=old
     if official:
         if h and h["date"]==official["date"]:
+            if h.get("source")=="taifex_daily":
+                h=official
+                future_saved[code]=h
+                return h
             hb=h["bars"]; ref=official["summary"]
             if (max(b["h"] for b in hb),min(b["l"] for b in hb),hb[-1]["c"])==(ref["h"],ref["l"],ref["c"]):
-                h={**h,"contract":official["contract"],"trade_date":official["trade_date"],"note":h.get("note","")+"；盤後 OHLC 與期交所一致"}
+                # Generate a stable status from current bars, never append to a cached note.
+                gaps=sum(max(0,(b["s"]-a["s"])//60-1) for a,b in zip(hb,hb[1:]))
+                label=SOURCE_LABELS.get(h.get("source"),h.get("source","分鐘行情"))
+                h={**h,"contract":official["contract"],"trade_date":official["trade_date"],"note":f"{label}分鐘行情；盤後 OHLC 與期交所一致"+(f"；分鐘缺口 {gaps} 根" if gaps else "")}
             else:h=official
         elif not h or official["date"]>=h["date"]:h=official
     if h:future_saved[code]=h;return h
@@ -958,7 +1006,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.2","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1071,7 +1119,7 @@ var generation=0, cursor=null;
 async function request(path,my){var r=await fetch(path+"?code="+encodeURIComponent(my),{cache:"no-store"});return r.json()}
 var sourceNames={mis:"證交所 MIS",twse:"證交所分鐘行情",cnyes:"鉅亨網",cnyes_future:"鉅亨台指期",wantgoo:"玩股網",yahoo:"Yahoo",tpex:"櫃買中心日行情",taifex_daily:"期交所盤後行情"};
 var historyPoints=[],livePoints=[],stale=false,lastSource="";
-function resetDay(d){series=[];historyPoints=[];livePoints=[];meta.d=d;meta.y=undefined;meta.contract=null;cursor=null;stale=false}
+function resetDay(d){series=[];historyPoints=[];livePoints=[];meta.d=d;meta.y=undefined;meta.contract=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
 function merge(){
  var map=new Map();historyPoints.forEach(p=>map.set(p.s,p));livePoints.forEach(p=>{var b=map.get(p.s);map.set(p.s,b?{...p,h:Math.max(p.h,b.h),l:Math.min(p.l,b.l),bh:Math.max(p.bh,b.bh),bl:Math.min(p.bl,b.bl)}:p)});
  var hi=-Infinity,lo=Infinity;series=Array.from(map.values()).sort((a,b)=>a.s-b.s).map(p=>{
@@ -1087,9 +1135,10 @@ async function loadHist(my,g){try{
  if(h.source==="taifex_daily"&&historyPoints.length>1){historyPoints=[];livePoints=[];}
  var lastHistory=historyPoints.at(-1);
  if(lastHistory&&h.bars.at(-1).s<lastHistory.s)return;
+ meta.histSource=h.source;meta.histNote=h.note||"";
  historyPoints=h.bars.map(b=>({s:b.s,p:b.c,h:b.h,l:b.l,bh:b.h,bl:b.l,summary:h.source==="taifex_daily"||h.source==="tpex"}));
  if(!livePoints.length||h.bars.at(-1).s>livePoints.at(-1).s){meta.src=h.source;meta.n=h.cname||h.name;meta.contract=h.contract||meta.contract;meta.trade_date=h.trade_date||meta.trade_date;if(h.prev!=null)meta.y=h.prev;stale=false;setMsg(h.note||"")}else if(h.contract){meta.contract=h.contract;meta.trade_date=h.trade_date||meta.trade_date}
- merge();refresh();
+ showNotes();merge();refresh();
  }catch(e){if(g===generation&&!series.length)setMsg("歷史走勢暫時無法取得")}}
 async function live(my,g){try{
  var j=await request("/api",my);if(g!==generation)return;
@@ -1105,8 +1154,9 @@ async function live(my,g){try{
  if(livePoints.at(-1)?.s===ts)livePoints.pop();livePoints.push(p);
  meta.n=m.n||meta.n;meta.src=m.src;meta.contract=m.contract||meta.contract;meta.trade_date=m.trade_date||meta.trade_date;meta.active=m.active;meta.age=m.age;
  var y=parseFloat(m.y);if(Number.isFinite(y)&&y>0)meta.y=y;
- stale=false;setMsg(j.note||"");merge();refresh();
+ stale=false;meta.quoteNote=j.note||"";showNotes();merge();refresh();
  }catch(e){if(g===generation){stale=true;setMsg("連線失敗，保留舊行情");refresh()}}}
+function showNotes(){setMsg([...new Set([meta.quoteNote,meta.histNote].filter(Boolean).flatMap(x=>x.split("；")).filter(Boolean))].join("；"))}
 function refresh(){if(series.length)render(series.at(-1));draw()}
 function render(p){
  $("nm").textContent=(meta.n||"")+(meta.c?" "+meta.c:"")+(meta.contract?" "+meta.contract:"");
@@ -1114,7 +1164,7 @@ function render(p){
  var d=meta.y==null?NaN:p.p-meta.y,cl=d>0?"up":d<0?"dn":"";
  $("px").className="px "+cl;$("chg").className=cl;$("chg").textContent=isFinite(d)?(d>0?"▲":d<0?"▼":"")+f(Math.abs(d))+"（"+f(d/meta.y*100)+"%）":"";
  $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=f(p.pw,0);
- $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知");
+ $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知")+(meta.histSource&&meta.histSource!==meta.src?"｜走勢："+(sourceNames[meta.histSource]||meta.histSource):"");
  if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":"｜最近行情");
  var b=$("bd");
  if(stale){b.className="badge b-no";b.textContent="行情暫停"}
