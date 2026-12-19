@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.4 官方優先＋期貨備援＋四關價）
+"""盤中多空力道監控表（V5.1.5 強弱關價＋傳統CDP）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1041,7 +1041,7 @@ class TableRows(HTMLParser):
             self.row.append("".join(self.cell).strip());self.cell=None
         if tag=="tr" and self.row is not None:self.rows.append(self.row);self.row=None
 
-def parse_taifex_report(html,code):
+def parse_taifex_report(html,code,contract=None):
     mode="一般交易時段行情表" if code=="TXFF" else "盤後交易時段行情表"
     pattern=r"(\d{4}/\d{2}/\d{2})\s*(?:&nbsp;|\s)*"+(r"08:45~13:45" if code=="TXFF" else r"15:00~次日05:00")
     match=re.search(pattern,html)
@@ -1049,6 +1049,7 @@ def parse_taifex_report(html,code):
     if not match or not td or mode not in html:raise ValueError("期交所盤別或日期未確認")
     day=match[1].replace("/","-");parser=TableRows();parser.feed(html)
     rows=[r for r in parser.rows if len(r)>=9 and r[0]=="TX" and re.fullmatch(r"\d{6}",r[1])]
+    if contract:rows=[r for r in rows if r[1]==contract]
     if not rows:raise ValueError("查無台指期月契約")
     row=min(rows,key=lambda r:r[1])
     o,h,l,c=map(num,row[2:6])
@@ -1227,9 +1228,192 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.4","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.5","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
+
+
+# ---------------- V5.1.5: fixed, previous-session CDP ----------------
+from decimal import Decimal, ROUND_HALF_UP
+
+cdp_cache=TTLCache()
+cdp_calendar_cache=TTLCache()
+cdp_lock=threading.RLock()
+
+def cdp_levels(h,l,c):
+    if not valid_ohlc(h,l,c):raise ValueError("前盤高低收無效")
+    h,l,c=map(lambda v:Decimal(str(v)), (h,l,c))
+    mid=(h+l+2*c)/4
+    r=h-l
+    # Round only for display; do not round intermediate CDP.
+    return {k:float(v.quantize(Decimal("0.01"),rounding=ROUND_HALF_UP))
+            for k,v in {"AH":mid+r,"NH":2*mid-l,"NL":2*mid-h,"AL":mid-r}.items()}
+
+def cdp_day(s):
+    d=to_ymd(s)
+    if not d:return None
+    try:return datetime.datetime.strptime(d,"%Y%m%d").date().isoformat()
+    except ValueError:return None
+
+def cdp_months(day):
+    month=(datetime.date.fromisoformat(day)-datetime.timedelta(days=1)).replace(day=1)
+    return [month,(month-datetime.timedelta(days=1)).replace(day=1)]
+
+def cdp_table(raw, code, month):
+    if str(raw.get("stat","")).lower()!="ok":return {}
+    tables=raw.get("tables") or [raw]
+    for table in tables:
+        fields=table.get("fields") or []
+        title=str(table.get("title",""))+" "+str(raw.get("title",""))
+        if kind(code)=="stock" and not re.search(r"(?<![0-9A-Za-z])"+re.escape(code)+r"(?![0-9A-Za-z])",title,re.I):
+            continue
+        keys=[("日期","資料日期"),("最高價","最高指數","最高"),("最低價","最低指數","最低"),("收盤價","收盤指數","收盤","收市")]
+        try:idx=[next(i for i,f in enumerate(fields) if str(f).strip() in names) for names in keys]
+        except StopIteration:continue
+        rows={}
+        for row in table.get("data",[]):
+            try:
+                day=cdp_day(row[idx[0]]);h,l,c=[num(row[i]) for i in idx[1:]]
+                if day and day.startswith(month.strftime("%Y-%m")) and valid_ohlc(h,l,c):
+                    rows[day]=(h,l,c)
+            except (IndexError,TypeError):continue
+        if rows:return rows
+    return {}
+
+def cdp_twse_month(code,month):
+    ep="https://www.twse.com.tw/indicesReport/MI_5MINS_HIST" if kind(code)=="tse_index" else "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
+    params={"date":month.strftime("%Y%m%d"),"response":"json"}
+    if kind(code)=="stock":params["stockNo"]=code
+    return cdp_table(http_json(ep+"?"+urlencode(params),timeout=5),code,month)
+
+def cdp_tpex_month(code,month):
+    url="https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock?"+urlencode({"code":code,"date":month.strftime("%Y/%m/%d"),"id":"","response":"json"})
+    return cdp_table(http_json(url,timeout=5),code,month)
+
+def previous_market_day(day):
+    # Official monthly TAIEX daily history is a market calendar, not weekday guessing.
+    for month in cdp_months(day):
+        k=month.isoformat()
+        with cdp_lock:rows=cdp_calendar_cache.get(k,600)
+        if rows is _MISS:
+            try:rows=cdp_twse_month("0000",month)
+            except Exception:rows={}
+            with cdp_lock:cdp_calendar_cache.put(k,rows)
+        if not rows:
+            # Do not jump over an unavailable more recent month.
+            return None
+        earlier=[d for d in rows if d<day]
+        if earlier:
+            prior=max(earlier)
+            return prior,rows[prior]
+    return None
+
+def cdp_daily_cnyes(code, day):
+    sym=cnyes_symbol(code)
+    end=int(iso_epoch(day,86399));start=end-32*86400
+    data=_cnyes_call(sym,"D",end,start) or _cnyes_call(sym,"D",start,end)
+    if not data:return {}
+    out={}
+    for t,h,l,c in zip(data["t"],data.get("h",[]),data.get("l",[]),data["c"]):
+        try:
+            d=ymd_from_epoch_tw(int(t));h,l,c=map(num,(h,l,c))
+            if valid_ohlc(h,l,c):out[d]=(h,l,c)
+        except Exception:continue
+    return out
+
+def cdp_daily_yahoo(code,day):
+    k=kind(code);c=code.upper()
+    syms=["^TWII"] if k=="tse_index" else ["^TWOII"] if k=="otc_index" else [c+".TW",c+".TWO"]
+    period2=int(iso_epoch(day,86399));period1=period2-32*86400
+    for sym in syms:
+        try:
+            raw=http_json(YH+quote(sym)+"?"+urlencode({"interval":"1d","period1":period1,"period2":period2,"includePrePost":"false"}),timeout=5)
+            r=raw["chart"]["result"][0]
+            if r["meta"]["symbol"].upper()!=sym.upper():continue
+            q=r["indicators"]["quote"][0];out={}
+            for t,h,l,c in zip(r["timestamp"],q["high"],q["low"],q["close"]):
+                h,l,c=map(num,(h,l,c))
+                if valid_ohlc(h,l,c):out[ymd_from_epoch_tw(int(t))]=(h,l,c)
+            if out:return out
+        except Exception:continue
+    return {}
+
+def cdp_select(rows,day,expected,ref=None,official=False):
+    dates=[d for d in rows if d<day]
+    if not dates:return None
+    d=max(dates)
+    if expected and d!=expected:return None
+    if not expected and (datetime.date.fromisoformat(day)-datetime.date.fromisoformat(d)).days>14:return None
+    if not expected and not official:
+        # A daily fallback without a confirmed market calendar must match previous
+        # close; prevent stale/split-adjusted rows from silently becoming pivots.
+        if ref is None or not math.isclose(rows[d][2],ref,abs_tol=0.011,rel_tol=1e-7):return None
+        if (datetime.date.fromisoformat(day)-datetime.date.fromisoformat(d)).days>14:return None
+    if not official and ref is not None and not math.isclose(rows[d][2],ref,abs_tol=0.011,rel_tol=1e-7):return None
+    return d,rows[d]
+
+def cdp_future_prior(code,day,contract,trade_date):
+    if not contract or not re.fullmatch(r"\d{6}",contract) or not trade_date:
+        raise ValueError("期貨契約／交易日未確認，暫不顯示CDP")
+    if code=="TXFF" and trade_date!=day:raise ValueError("期貨日盤日期不符")
+    if code=="WTXP&" and trade_date<=day:raise ValueError("期貨夜盤交易日不符")
+    prior=previous_market_day(trade_date)
+    if not prior:raise ValueError("前一交易日未確認")
+    prev=prior[0]
+    url=TAIFEX_DAILY+"?"+urlencode({"queryDate":prev.replace("-","/"),"commodity_id":"TX","marketCode":0 if code=="TXFF" else 1})
+    with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":UA}),timeout=7) as r:
+        report=parse_taifex_report(r.read().decode("utf-8",errors="replace"),code,contract)
+    # Same actual contract and same session, never the continuous series.
+    if report["trade_date"]!=prev or report["contract"]!=contract or report["date"]>=day:
+        raise ValueError("前盤契約或交易日不符")
+    s=report["summary"]
+    return report["date"],(s["h"],s["l"],s["c"]),"期交所同契約同盤別",prev
+
+def cdp_fetch(code,day,contract=None,trade_date=None,ref=None):
+    date=datetime.date.fromisoformat(day)
+    if date.isoformat()!=day or day>tw_today():raise ValueError("行情日期無效")
+    if code in FUTURES:
+        d,ohlc,src,prev_trade=cdp_future_prior(code,day,contract,trade_date)
+    else:
+        prior=previous_market_day(day);expected=prior[0] if prior else None
+        hit=None;src=None;prev_trade=None
+        if kind(code)=="tse_index" and prior:
+            hit=prior;src="證交所指數日行情"
+        elif kind(code)=="otc_index" and expected:
+            h=official_index5(code,expected)
+            if h:
+                bs=h["bars"];hit=(expected,(max(b["h"] for b in bs),min(b["l"] for b in bs),bs[-1]["c"]))
+                src="櫃買中心官方5秒"
+        elif kind(code)=="stock":
+            for label,fn in [("證交所日行情",cdp_twse_month),("櫃買中心日行情",cdp_tpex_month)]:
+                for month in cdp_months(day):
+                    try:rows=fn(code,month)
+                    except Exception:break
+                    hit=cdp_select(rows,day,expected,ref,True)
+                    if hit:src=label;break
+                    if expected and expected.startswith(month.strftime("%Y-%m")):break
+                if hit:break
+        if not hit:
+            for label,fn in [("鉅亨網日行情",cdp_daily_cnyes),("Yahoo日行情",cdp_daily_yahoo)]:
+                try:hit=cdp_select(fn(code,day),day,expected,ref)
+                except Exception:hit=None
+                if hit:src=label;break
+        if not hit:raise ValueError("前一交易日完整高低收未取得或日期／昨收不符")
+        d,ohlc=hit
+    h,l,c=ohlc
+    levels=cdp_levels(h,l,c)
+    return {"code":code,"date":day,"basis_date":d,"basis_trade_date":prev_trade,"contract":contract,
+            "h":h,"l":l,"c":c,"source":src,**levels}
+
+def get_cdp(code,day,contract=None,trade_date=None,ref=None):
+    key=(code,day,contract,trade_date,ref)
+    with cdp_lock:cached=cdp_cache.get(key,3600)
+    if cached is not _MISS:
+        if not cached.get("error") or cdp_cache.get(key,90) is not _MISS:return cached
+    try:result=cdp_fetch(code,day,contract,trade_date,ref)
+    except Exception as e:result={"error":short(e)}
+    with cdp_lock:cdp_cache.put(key,result)
+    return result
 
 
 # ---------------------------------------------------------------- 網頁伺服器
@@ -1252,10 +1436,14 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/search":
             self._json(search_names(parse_qs(u.query).get("q", [""])[0][:80])); return
-        if u.path in ("/api", "/hist", "/diag"):
+        if u.path in ("/api", "/hist", "/diag", "/cdp"):
             try:
                 code = clean_code(parse_qs(u.query).get("code", ["0000"])[0])
-                if u.path == "/api":
+                if u.path == "/cdp":
+                    params=parse_qs(u.query)
+                    arg=lambda k:params.get(k,[None])[0]
+                    self._json(get_cdp(code,arg("date"),arg("contract"),arg("trade_date"),num(arg("prev"))))
+                elif u.path == "/api":
                     q, note = future_quote(code) if code in FUTURES else get_quote(code)
                     self._json({"error": note} if q is None else
                                {"msgArray": [q], "note": note, "src": q.get("src", "mis")})
@@ -1295,6 +1483,14 @@ button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .b-up{background:#3a1d22;color:#ff6b76}.b-dn{background:#173326;color:#43d08a}.b-mid{background:#3a3318;color:#e6c453}.b-no{background:#1b2029;color:#9099ad}
 .kv{font-size:14px;color:#9099ad}.kv b{font-size:17px}
 canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;border:1px solid #6b1a1a;border-radius:6px}
+.modebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 8px}
+.modepill{display:inline-flex;border:1px solid #555d70;border-radius:999px;padding:2px;background:#202430;gap:2px;flex-shrink:0}
+.modepill button{border:0;background:transparent;color:#aab2c3;font-size:12px;font-weight:700;padding:5px 10px;line-height:1.2;border-radius:999px}
+.modepill button[aria-pressed=true]{background:#2f5fd0;color:white}
+.modepill button:focus-visible{outline:2px solid #b8caff;outline-offset:2px}
+#cdpBasis{font-size:12px;color:#8fb4ff}
+#cdpValues{display:inline-flex;gap:12px;flex-wrap:wrap}
+[hidden]{display:none!important}
 .dtl{font-size:15px;font-weight:700;color:#8fb4ff;margin:4px 0}
 .msg{font-size:13px;color:#9099ad;margin-top:8px}
 @media(max-width:600px){canvas{height:460px}}
@@ -1305,20 +1501,27 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
  <button id="go">查詢</button>
  <span class="kv">0000 加權｜OTC 櫃買｜TXFF 日盤｜WTXP&amp; 夜盤</span>
 </div>
+<div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div><span id="cdpBasis" hidden></span></div>
 <div class="info">
  <span class="name" id="nm">–</span><span class="px" id="px">–</span><span id="chg"></span>
  <span class="badge b-no" id="bd">等待資料</span>
- <span class="kv">強關 <b class="up" id="sv">–</b></span>
- <span class="kv">弱關 <b class="dn" id="wv">–</b></span>
+ <span class="kv bullLevel" id="wrap_sv">強關 <b class="up" id="sv">–</b></span>
+ <span class="kv bullLevel" id="wrap_wv">弱關 <b class="dn" id="wv">–</b></span>
  <span class="kv">力道 <b id="pw">–</b></span>
  <span class="kv" id="tm"></span>
- <span class="kv">超漲 <b class="up" id="ov">–</b></span>
- <span class="kv">超跌 <b class="dn" id="uv">–</b></span>
+ <span id="cdpValues" hidden>
+  <span class="kv">AH <b class="up" id="cdpAH">–</b></span>
+  <span class="kv">NH <b class="up" id="cdpNH">–</b></span>
+  <span class="kv">NL <b class="dn" id="cdpNL">–</b></span>
+  <span class="kv">AL <b class="dn" id="cdpAL">–</b></span>
+ </span>
+ <span class="kv bullLevel" id="wrap_ov">超漲 <b class="up" id="ov">–</b></span>
+ <span class="kv bullLevel" id="wrap_uv">超跌 <b class="dn" id="uv">–</b></span>
 </div>
 <div class="dtl" id="dt">資料日期：讀取中…</div>
 <div class="msg" id="msg" style="color:#ffb454"></div>
 <canvas id="cv"></canvas>
-<div class="msg">紅實線＝強關 0.618；綠實線＝弱關 0.382；紅虛線＝超漲 0.786；綠虛線＝超跌 0.214。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
+<div class="msg" id="legend">紅實線＝強關 0.618；綠實線＝弱關 0.382；紅虛線＝超漲 0.786；綠虛線＝超跌 0.214。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
 </div>
 <script>
 var $=function(i){return document.getElementById(i)};
@@ -1338,10 +1541,48 @@ function rebuild(){
   series=bars.map(function(b){hi=Math.max(hi,b.h);lo=Math.min(lo,b.l);return mkPt(b.s,b.c,hi,lo)});
 }
 var generation=0, cursor=null;
+var indicatorMode="bull",cdpData=null,cdpKey="",cdpPending=false,cdpAttempt=0,cdpError="",cdpRequest=0;
+var bullLegend=$("legend").textContent;
+function cdpIdentity(){return [code,meta.d||"",meta.contract||"",meta.trade_date||""].join("|")}
+function clearCDP(){cdpData=null;cdpKey="";cdpPending=false;cdpAttempt=0;cdpError="";cdpRequest++}
+function activeCDP(){
+ return cdpKey===cdpIdentity()&&cdpData&&cdpData.date===meta.d?cdpData:null;
+}
+function renderCDP(){
+ var enabled=indicatorMode==="cdp",v=enabled?activeCDP():null;
+ $("modeBull").setAttribute("aria-pressed",String(!enabled));$("modeCDP").setAttribute("aria-pressed",String(enabled));
+ ["sv","wv","ov","uv"].forEach(k=>$("wrap_"+k).hidden=enabled);
+ $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=!enabled;
+ ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
+ $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
+ $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；力道仍為當盤區間位置法 −100～100。":bullLegend;
+}
+async function ensureCDP(){
+ if(indicatorMode!=="cdp"||!meta.d)return;
+ var key=cdpIdentity();
+ if(cdpKey!==key){clearCDP();cdpKey=key}
+ if(cdpData||cdpPending||Date.now()-cdpAttempt<90000)return;
+ cdpPending=true;cdpAttempt=Date.now();cdpError="";
+ var token=++cdpRequest,g=generation,params=new URLSearchParams({code:code,date:meta.d});
+ if(meta.contract)params.set("contract",meta.contract);
+ if(meta.trade_date)params.set("trade_date",meta.trade_date);
+ if(Number.isFinite(meta.y))params.set("prev",meta.y);
+ renderCDP();
+ try{
+  var response=await fetch("/cdp?"+params.toString(),{cache:"no-store"}),v=await response.json();
+  if(g!==generation||token!==cdpRequest||key!==cdpIdentity())return;
+  if(v.error)cdpError=v.error;
+  else if(v.code===code&&v.date===meta.d&&v.basis_date<meta.d&&(!meta.contract||v.contract===meta.contract)&&["AH","NH","NL","AL"].every(k=>Number.isFinite(v[k]))&&v.AH>=v.NH&&v.NH>=v.NL&&v.NL>=v.AL)cdpData=v;
+  else cdpError="CDP 日期／數值未通過驗證";
+ }catch(e){if(g===generation&&token===cdpRequest&&key===cdpIdentity())cdpError="前盤資料連線失敗"}
+ finally{if(g===generation&&token===cdpRequest&&key===cdpIdentity()){cdpPending=false;renderCDP();draw()}}
+}
+function switchMode(mode){indicatorMode=mode;renderCDP();refresh()}
+$("modeBull").onclick=()=>switchMode("bull");$("modeCDP").onclick=()=>switchMode("cdp");
 async function request(path,my){var r=await fetch(path+"?code="+encodeURIComponent(my),{cache:"no-store"});return r.json()}
 var sourceNames={mis:"證交所 MIS",twse:"證交所分鐘行情",cnyes:"鉅亨網",cnyes_future:"鉅亨台指期",wantgoo:"玩股網",yahoo:"Yahoo",tpex:"櫃買中心日行情",taifex_daily:"期交所盤後行情",taifex_ticks:"期交所逐筆重建",twse_index5:"證交所官方5秒",tpex_index5:"櫃買中心官方5秒"};
 var historyPoints=[],livePoints=[],stale=false,lastSource="";
-function resetDay(d){series=[];historyPoints=[];livePoints=[];meta.d=d;meta.y=undefined;meta.priceLimits=null;meta.contract=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
+function resetDay(d){clearCDP();series=[];historyPoints=[];livePoints=[];meta.d=d;meta.y=undefined;meta.priceLimits=null;meta.contract=null;meta.trade_date=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
 function merge(){
  var map=new Map();historyPoints.forEach(p=>map.set(p.s,p));livePoints.forEach(p=>{var b=map.get(p.s);map.set(p.s,b?{...p,h:Math.max(p.h,b.h),l:Math.min(p.l,b.l),bh:Math.max(p.bh,b.bh),bl:Math.min(p.bl,b.bl)}:p)});
  var hi=-Infinity,lo=Infinity;series=Array.from(map.values()).sort((a,b)=>a.s-b.s).map(p=>{
@@ -1384,7 +1625,7 @@ async function live(my,g){try{
  stale=false;meta.quoteNote=j.note||"";showNotes();merge();refresh();
  }catch(e){if(g===generation){stale=true;setMsg("連線失敗，保留舊行情");refresh()}}}
 function showNotes(){setMsg([...new Set([meta.quoteNote,meta.histNote].filter(Boolean).flatMap(x=>x.split("；")).filter(Boolean))].join("；"))}
-function refresh(){if(series.length)render(series.at(-1));draw()}
+function refresh(){if(series.length)render(series.at(-1));renderCDP();draw();ensureCDP()}
 function exactIndexSource(s){return s==="twse_index5"||s==="tpex_index5"}
 function limitClass(price){
  var b=meta.priceLimits;
@@ -1403,13 +1644,14 @@ function render(p){
  $("chg").className=cl;$("chg").textContent=isFinite(d)?(d>0?"▲":d<0?"▼":"")+f(Math.abs(d))+"（"+f(d/meta.y*100)+"%）":"";
  $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=f(p.pw,0);
  $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知")+(meta.histSource&&meta.histSource!==meta.src?"｜走勢："+(sourceNames[meta.histSource]||meta.histSource):"");
- if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":meta.src==="taifex_ticks"?"｜盤後成交走勢":exactIndexSource(meta.histSource)?"｜官方盤後5秒":"｜最近行情");
+ if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":meta.src==="taifex_ticks"?"｜盤後成交走勢":exactIndexSource(meta.histSource)?"｜官方盤後5秒":"");
  var b=$("bd");
  if(stale){b.className="badge b-no";b.textContent="行情暫停"}
  else if(p.h<=p.l){b.className="badge b-no";b.textContent="區間過小"}
  else if(p.p>p.S){b.className="badge b-up";b.textContent="多方行情"}
  else if(p.p<p.W){b.className="badge b-dn";b.textContent="空方行情"}
  else{b.className="badge b-mid";b.textContent="整理格局"}
+ if(indicatorMode==="cdp"&&!stale)b.textContent="當盤："+b.textContent;
 }
 function draw(){
   var cv=$("cv"),dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
@@ -1421,6 +1663,8 @@ function draw(){
   // 上圖座標範圍
   var lo=Infinity,hi=-Infinity;
   series.forEach(function(o){lo=Math.min(lo,o.p,o.W,o.l);hi=Math.max(hi,o.p,o.S,o.h)});
+  var fixed=indicatorMode==="cdp"?activeCDP():null;
+  if(fixed){lo=Math.min(lo,fixed.AL);hi=Math.max(hi,fixed.AH)}
   if(meta.y!=null&&isFinite(meta.y)){lo=Math.min(lo,meta.y);hi=Math.max(hi,meta.y)}
   if(!isFinite(lo)){g.fillStyle="#9099ad";g.fillText("等待資料…",L+10,top+20);return}
   var pad=Math.max((hi-lo)*0.06,Math.abs(hi)*0.0001,0.01);lo-=pad;hi+=pad;
@@ -1440,10 +1684,18 @@ function draw(){
     series.forEach(function(o,i){var x=X(o.s),y=Y(o[key]);
       if(i===0)g.moveTo(x,y);else{if(step)g.lineTo(x,Y(series[i-1][key]));g.lineTo(x,y)}});
     var e=series[series.length-1];if(step&&series.length)g.lineTo(X(e.s)+1,Y(e[key]));g.stroke()}
+  if(indicatorMode==="cdp"){
+    if(fixed){
+      [["AH","#ff5555",true],["NH","#ff2a2a",false],["NL","#1fbf4a",false],["AL","#36da77",true]].forEach(([key,color,dash])=>{
+        g.strokeStyle=color;g.lineWidth=1.2;g.setLineDash(dash?[4,4]:[]);g.beginPath();g.moveTo(L,Y(fixed[key]));g.lineTo(L+pw,Y(fixed[key]));g.stroke()
+      });g.setLineDash([]);
+    }
+  }else{
   line("S","#ff2a2a",true);line("W","#1fbf4a",true);g.setLineDash([4,4]);line("O","#ff5555",true);line("U","#36da77",true);g.setLineDash([]);
   if(series.length===1){var o1=series[0];g.setLineDash([6,4]);g.lineWidth=1.0;
     g.strokeStyle="#ff2a2a";g.beginPath();g.moveTo(L,Y(o1.S));g.lineTo(L+pw,Y(o1.S));g.stroke();
     g.strokeStyle="#1fbf4a";g.beginPath();g.moveTo(L,Y(o1.W));g.lineTo(L+pw,Y(o1.W));g.stroke();g.setLineDash([4,4]);[["O","#ff5555"],["U","#36da77"]].forEach(([k,c])=>{g.strokeStyle=c;g.beginPath();g.moveTo(L,Y(o1[k]));g.lineTo(L+pw,Y(o1[k]));g.stroke()});g.setLineDash([])}
+  }
   g.strokeStyle="#ffffff";g.lineWidth=1.3;
   if(series.length===1){g.fillStyle="#fff";g.beginPath();g.arc(X(series[0].s),Y(series[0].p),3,0,7);g.fill()}
   else line("p","#ffffff",false);
@@ -1472,16 +1724,16 @@ function draw(){
   if(cursor!==null&&series.length){
     var t=T0+Math.max(0,Math.min(1,(cursor-L)/pw))*(T1-T0),p=series.reduce((a,b)=>Math.abs(a.s-t)<=Math.abs(b.s-t)?a:b),x=X(p.s),y=Y(p.p);
     g.strokeStyle="#aaaaaa";g.lineWidth=.8;g.beginPath();g.moveTo(x,top);g.lineTo(x,y2+h2);g.moveTo(L,y);g.lineTo(L+pw,y);g.stroke();
-    var vals=[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"超漲 "+f(p.O),"超跌 "+f(p.U)],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=112;
+    var vals=indicatorMode==="cdp"?[fmtT(p.s),"成交 "+f(p.p),...["AH","NH","NL","AL"].map(k=>k+" "+(fixed?f(fixed[k]):"–"))]:[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"超漲 "+f(p.O),"超跌 "+f(p.U)],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=112;
     var bx=x<L+pw/2?x+8:x-bw-8;bx=Math.max(L+2,Math.min(bx,L+pw-bw-2));
     var by=y<top+h1/2?top+h1-bh-4:top+4;by=Math.max(top+2,Math.min(by,top+h1-bh-2));
     g.fillStyle="rgba(0,0,0,0.6)";g.fillRect(bx,by,bw,bh);g.strokeStyle="rgba(185,185,185,.65)";g.strokeRect(bx,by,bw,bh);
-    vals.forEach((v,i)=>{g.fillStyle=i===2||i===4?"#ff8a92":i===3||i===5?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
+    vals.forEach((v,i)=>{g.fillStyle=(indicatorMode==="cdp"?(i===2||i===3):(i===2||i===4))?"#ff8a92":i>=2?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
   }
 }
 async function start(selected){
- var g=++generation;clearTimeout(timer);code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};
- ["px","sv","wv","ov","uv","pw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";$("bd").textContent="等待資料";$("bd").className="badge b-no";$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");draw();
+ var g=++generation;clearTimeout(timer);clearCDP();code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};
+ ["px","sv","wv","ov","uv","pw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";$("bd").textContent="等待資料";$("bd").className="badge b-no";$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
  var ticks=0;async function poll(){await live(my,g);if(g===generation){if(++ticks%6===0)loadHist(my,g);timer=setTimeout(poll,+$("iv").value)}}
  poll();loadHist(my,g);
 }
