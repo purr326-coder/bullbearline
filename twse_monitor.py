@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.12 新增開高／開低標籤）
+"""盤中多空力道監控表（V5.1.13 開盤標籤同色細邊框）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1261,7 +1261,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.12","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.13","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1521,6 +1521,7 @@ button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .px{font-size:26px;font-weight:700}
 .px.limit-up,.px.limit-down{color:#fff;border-radius:5px;padding:2px 8px;display:inline-block;line-height:1.2}.px.limit-up{background:#d91f30}.px.limit-down{background:#008c49}
 .badge{padding:4px 12px;border-radius:999px;font-weight:700}
+#openGap{border:1px solid currentColor}
 .up{color:#ff4d5a}.dn{color:#27c97a}.mid{color:#e6c453}.prevHigh{color:#f7a64d}.prevLow{color:#b599f5}
 .b-up{background:#3a1d22;color:#ff6b76}.b-dn{background:#173326;color:#43d08a}.b-mid{background:#3a3318;color:#e6c453}.b-no{background:#1b2029;color:#9099ad}
 .kv{font-size:14px;color:#9099ad}.kv b{font-size:17px}
