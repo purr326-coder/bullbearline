@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.9 移除 CDP 三種行情提示）
+"""盤中多空力道監控表（V5.1.10 關價優先排列）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1228,7 +1228,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.9","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.10","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1474,7 +1474,15 @@ input::placeholder{color:#8f98ad}
 input:focus,select:focus{outline:none;border-color:#7d93d0}
 input{width:100%;font-size:16px}.searchwrap{position:relative;flex:1;min-width:120px}#suggest{position:absolute;top:100%;left:0;right:0;z-index:10;background:#30343e;border:1px solid #626875;border-radius:8px;max-height:280px;overflow:auto}#suggest button{display:block;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid #626875;border-radius:0}.bar .kv{flex-basis:100%}
 button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
-.info{display:flex;gap:18px;flex-wrap:wrap;align-items:baseline;margin:8px 0}
+.quoteRow,.levelRow,.levelGroup,.metadata{display:flex;flex-wrap:wrap;align-items:baseline;min-width:0}
+.quoteRow{gap:8px 18px;margin:8px 0}
+.levelRow{gap:10px 16px;margin:8px 0}
+.levelGroup{gap:8px 14px;max-width:100%}
+.levelGroup .kv,#cdpValues .kv,#cdpPower{white-space:nowrap}
+.extraLevels{border-left:1px solid #626875;padding-left:16px}
+.metadata{gap:4px 14px;margin:4px 0}
+.metadata #tm{overflow-wrap:anywhere}
+#cdpBasis{overflow-wrap:anywhere}
 .name{font-size:20px;font-weight:700}
 .px{font-size:26px;font-weight:700}
 .px.limit-up,.px.limit-down{color:#fff;border-radius:5px;padding:2px 8px;display:inline-block;line-height:1.2}.px.limit-up{background:#d91f30}.px.limit-down{background:#008c49}
@@ -1489,11 +1497,11 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
 .modepill button[aria-pressed=true]{background:#2f5fd0;color:white}
 .modepill button:focus-visible{outline:2px solid #b8caff;outline-offset:2px}
 #cdpBasis{font-size:12px;color:#8fb4ff}
-#cdpValues{display:inline-flex;gap:12px;flex-wrap:wrap}
+#cdpValues{display:flex;gap:8px 16px;flex-wrap:wrap;margin:8px 0}
 [hidden]{display:none!important}
-.dtl{font-size:15px;font-weight:700;color:#8fb4ff;margin:4px 0}
+.dtl{font-size:15px;font-weight:700;color:#8fb4ff;margin:0}
 .msg{font-size:13px;color:#9099ad;margin-top:8px}
-@media(max-width:600px){canvas{height:460px}}
+@media(max-width:600px){canvas{height:460px}.extraLevels{border-left:0;padding-left:0}.levelRow{column-gap:14px}.metadata{flex-direction:column;align-items:flex-start}}
 </style></head><body><div class="wrap">
 <div class="bar">
  <div class="searchwrap"><input id="code" autocomplete="off" aria-label="輸入股號或股名" placeholder="輸入股號或股名"><div id="suggest" hidden></div></div>
@@ -1501,24 +1509,34 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
  <button id="go">查詢</button>
  <span class="kv">0000 加權｜OTC 櫃買｜TXFF 日盤｜WTXP&amp; 夜盤</span>
 </div>
-<div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div><span id="cdpBasis" hidden></span></div>
-<div class="info">
+<div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div></div>
+<div class="quoteRow">
  <span class="name" id="nm">–</span><span class="px" id="px">–</span><span id="chg"></span>
  <span class="badge b-no" id="bd">等待資料</span>
- <span class="kv bullLevel" id="wrap_sv">強關 <b class="up" id="sv">–</b></span>
- <span class="kv bullLevel" id="wrap_wv">弱關 <b class="dn" id="wv">–</b></span>
- <span class="kv">力道 <b id="pw">–</b></span>
- <span class="kv" id="tm"></span>
- <span id="cdpValues" hidden>
-  <span class="kv">AH <b class="up" id="cdpAH">–</b></span>
-  <span class="kv">NH <b class="up" id="cdpNH">–</b></span>
-  <span class="kv">NL <b class="dn" id="cdpNL">–</b></span>
-  <span class="kv">AL <b class="dn" id="cdpAL">–</b></span>
- </span>
- <span class="kv bullLevel" id="wrap_ov">超漲 <b class="up" id="ov">–</b></span>
- <span class="kv bullLevel" id="wrap_uv">超跌 <b class="dn" id="uv">–</b></span>
+ <span class="kv" id="cdpPower" hidden>力道 <b id="cdpPw">–</b></span>
 </div>
-<div class="dtl" id="dt">資料日期：讀取中…</div>
+<div class="levelRow" id="bullValues">
+ <div class="levelGroup">
+  <span class="kv bullLevel" id="wrap_sv">強關 <b class="up" id="sv">–</b></span>
+  <span class="kv bullLevel" id="wrap_wv">弱關 <b class="dn" id="wv">–</b></span>
+  <span class="kv">力道 <b id="pw">–</b></span>
+ </div>
+ <div class="levelGroup extraLevels">
+  <span class="kv bullLevel" id="wrap_ov">超漲 <b class="up" id="ov">–</b></span>
+  <span class="kv bullLevel" id="wrap_uv">超跌 <b class="dn" id="uv">–</b></span>
+ </div>
+</div>
+<div id="cdpValues" hidden>
+ <span class="kv">AH <b class="up" id="cdpAH">–</b></span>
+ <span class="kv">NH <b class="up" id="cdpNH">–</b></span>
+ <span class="kv">NL <b class="dn" id="cdpNL">–</b></span>
+ <span class="kv">AL <b class="dn" id="cdpAL">–</b></span>
+</div>
+<div class="metadata">
+ <div class="dtl" id="dt">資料日期：讀取中…</div>
+ <span class="kv" id="tm"></span>
+</div>
+<div id="cdpBasis" hidden></div>
 <div class="msg" id="msg" style="color:#ffb454"></div>
 <canvas id="cv"></canvas>
 <div class="msg" id="legend">紅實線＝強關 0.618；綠實線＝弱關 0.382；紅虛線＝超漲 0.786；綠虛線＝超跌 0.214。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
@@ -1551,7 +1569,7 @@ function activeCDP(){
 function renderCDP(){
  var enabled=indicatorMode==="cdp",v=enabled?activeCDP():null;
  $("modeBull").setAttribute("aria-pressed",String(!enabled));$("modeCDP").setAttribute("aria-pressed",String(enabled));
- ["sv","wv","ov","uv"].forEach(k=>$("wrap_"+k).hidden=enabled);
+ $("bullValues").hidden=enabled;$("cdpPower").hidden=!enabled;
  $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=!enabled;
  ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
  $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
@@ -1642,7 +1660,7 @@ function render(p){
  $("px").className="px "+cl+(lc?" "+lc:"");
  $("px").title=lc?(lc==="limit-up"?"漲停":"跌停")+"（"+meta.priceLimits.source+"）":"";
  $("chg").className=cl;$("chg").textContent=isFinite(d)?(d>0?"▲":d<0?"▼":"")+f(Math.abs(d))+"（"+f(d/meta.y*100)+"%）":"";
- $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=f(p.pw,0);
+ $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=$("cdpPw").textContent=f(p.pw,0);
  $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知")+(meta.histSource&&meta.histSource!==meta.src?"｜走勢："+(sourceNames[meta.histSource]||meta.histSource):"");
  if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":meta.src==="taifex_ticks"?"｜盤後成交走勢":exactIndexSource(meta.histSource)?"｜官方盤後5秒":"");
  renderRegime(p);
@@ -1756,7 +1774,7 @@ function draw(){
 }
 async function start(selected){
  var g=++generation;clearTimeout(timer);clearCDP();code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};
- ["px","sv","wv","ov","uv","pw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";renderRegime(null);$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
+ ["px","sv","wv","ov","uv","pw","cdpPw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";renderRegime(null);$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
  var ticks=0;async function poll(){await live(my,g);if(g===generation){if(++ticks%6===0)loadHist(my,g);timer=setTimeout(poll,+$("iv").value)}}
  poll();loadHist(my,g);
 }
