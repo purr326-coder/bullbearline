@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.8 手機查價線點空白關閉）
+"""盤中多空力道監控表（V5.1.9 移除 CDP 三種行情提示）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1228,7 +1228,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.8","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.9","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1555,7 +1555,7 @@ function renderCDP(){
  $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=!enabled;
  ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
  $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
- $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；行情標籤依 NH／NL 分為偏多、區間震盪、偏空三區；AH／AL 仍為參考線，不預測漲跌。力道仍為當盤區間位置法 −100～100。":bullLegend;
+ $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；AH／AL 為參考線，不預測漲跌。力道仍為當盤區間位置法 −100～100。":bullLegend;
 }
 async function ensureCDP(){
  if(indicatorMode!=="cdp"||!meta.d)return;
@@ -1657,11 +1657,8 @@ function classifyRegime(p, mode, fixed, paused){
       !(fixed.AH>=fixed.NH&&fixed.NH>=fixed.NL&&fixed.NL>=fixed.AL))
      return ["b-no","CDP 待確認"];
    if(fixed.AH===fixed.AL)return ["b-no","CDP 區間過小"];
-   // Three display regimes: merge beyond AH/AL into the adjacent region.
-   // NH and NL equality belongs to the central region.
-   if(p.p>fixed.NH)return ["b-up","偏多行情"];
-   if(p.p<fixed.NL)return ["b-dn","偏空行情"];
-   return ["b-mid","區間震盪"];
+   // CDP levels are displayed without directional regime labels.
+   return null;
  }
  if(p.h<=p.l)return ["b-no","區間過小"];
  if(p.p>p.S)return ["b-up","多方行情"];
@@ -1670,11 +1667,14 @@ function classifyRegime(p, mode, fixed, paused){
 }
 function renderRegime(p){
  var fixed=indicatorMode==="cdp"?activeCDP():null;
- var [style,label]=classifyRegime(p,indicatorMode,fixed,stale);
+ var result=classifyRegime(p,indicatorMode,fixed,stale);
  var badge=$("bd");
+ badge.hidden=result===null;
+ if(!result){badge.className="badge";badge.textContent="";badge.title="";return}
+ var [style,label]=result;
  badge.className="badge "+style;
  badge.textContent=label;
- badge.title=indicatorMode==="cdp"?"依前一交易日固定 CDP 的 NH／NL 分為三區；AH／AL 保留參考，力道仍由當盤高低價計算。":"依當盤強關 0.618／弱關 0.382 區間分類。";
+ badge.title=indicatorMode==="cdp"?"CDP 資料狀態。":"依當盤強關 0.618／弱關 0.382 區間分類。";
 }
 function draw(){
   var cv=$("cv"),dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
@@ -1756,7 +1756,7 @@ function draw(){
 }
 async function start(selected){
  var g=++generation;clearTimeout(timer);clearCDP();code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};
- ["px","sv","wv","ov","uv","pw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";$("bd").textContent="等待資料";$("bd").className="badge b-no";$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
+ ["px","sv","wv","ov","uv","pw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";renderRegime(null);$("nm").textContent="讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
  var ticks=0;async function poll(){await live(my,g);if(g===generation){if(++ticks%6===0)loadHist(my,g);timer=setTimeout(poll,+$("iv").value)}}
  poll();loadHist(my,g);
 }
