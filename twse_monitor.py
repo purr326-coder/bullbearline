@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.10 關價優先排列）
+"""盤中多空力道監控表（V5.1.11 強弱關價改用昨高昨低）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -1228,7 +1228,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.10","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.11","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1403,13 +1403,13 @@ def cdp_fetch(code,day,contract=None,trade_date=None,ref=None):
     h,l,c=ohlc
     levels=cdp_levels(h,l,c)
     return {"code":code,"date":day,"basis_date":d,"basis_trade_date":prev_trade,"contract":contract,
-            "h":h,"l":l,"c":c,"source":src,**levels}
+            "h":h,"l":l,"c":c,"source":src,"basis_verified":bool(code in FUTURES or (expected and d==expected)),**levels}
 
 def get_cdp(code,day,contract=None,trade_date=None,ref=None):
     key=(code,day,contract,trade_date,ref)
     with cdp_lock:cached=cdp_cache.get(key,3600)
     if cached is not _MISS:
-        if not cached.get("error") or cdp_cache.get(key,90) is not _MISS:return cached
+        if (not cached.get("error") and cached.get("basis_verified")) or cdp_cache.get(key,90) is not _MISS:return cached
     try:result=cdp_fetch(code,day,contract,trade_date,ref)
     except Exception as e:result={"error":short(e)}
     with cdp_lock:cdp_cache.put(key,result)
@@ -1487,7 +1487,7 @@ button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .px{font-size:26px;font-weight:700}
 .px.limit-up,.px.limit-down{color:#fff;border-radius:5px;padding:2px 8px;display:inline-block;line-height:1.2}.px.limit-up{background:#d91f30}.px.limit-down{background:#008c49}
 .badge{padding:4px 12px;border-radius:999px;font-weight:700}
-.up{color:#ff4d5a}.dn{color:#27c97a}.mid{color:#e6c453}
+.up{color:#ff4d5a}.dn{color:#27c97a}.mid{color:#e6c453}.prevHigh{color:#f7a64d}.prevLow{color:#b599f5}
 .b-up{background:#3a1d22;color:#ff6b76}.b-dn{background:#173326;color:#43d08a}.b-mid{background:#3a3318;color:#e6c453}.b-no{background:#1b2029;color:#9099ad}
 .kv{font-size:14px;color:#9099ad}.kv b{font-size:17px}
 canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;border:1px solid #6b1a1a;border-radius:6px}
@@ -1522,8 +1522,8 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
   <span class="kv">力道 <b id="pw">–</b></span>
  </div>
  <div class="levelGroup extraLevels">
-  <span class="kv bullLevel" id="wrap_ov">超漲 <b class="up" id="ov">–</b></span>
-  <span class="kv bullLevel" id="wrap_uv">超跌 <b class="dn" id="uv">–</b></span>
+  <span class="kv bullLevel" id="wrap_ov">昨高 <b class="prevHigh" id="ov">–</b></span>
+  <span class="kv bullLevel" id="wrap_uv">昨低 <b class="prevLow" id="uv">–</b></span>
  </div>
 </div>
 <div id="cdpValues" hidden>
@@ -1539,7 +1539,7 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
 <div id="cdpBasis" hidden></div>
 <div class="msg" id="msg" style="color:#ffb454"></div>
 <canvas id="cv"></canvas>
-<div class="msg" id="legend">紅實線＝強關 0.618；綠實線＝弱關 0.382；紅虛線＝超漲 0.786；綠虛線＝超跌 0.214。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
+<div class="msg" id="legend">紅實線＝強關 0.618；綠實線＝弱關 0.382；橘虛線＝昨高；紫虛線＝昨低（前一交易日，期貨為同契約同盤別）。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
 </div>
 <script>
 var $=function(i){return document.getElementById(i)};
@@ -1566,20 +1566,27 @@ function clearCDP(){cdpData=null;cdpKey="";cdpPending=false;cdpAttempt=0;cdpErro
 function activeCDP(){
  return cdpKey===cdpIdentity()&&cdpData&&cdpData.date===meta.d?cdpData:null;
 }
+function activePrior(){
+ var v=activeCDP();
+ return v&&v.code===code&&v.basis_verified===true&&[v.h,v.l,v.c].every(Number.isFinite)&&v.h>=v.c&&v.c>=v.l?v:null;
+}
+function chartRightMargin(){return indicatorMode==="cdp"?64:82}
 function renderCDP(){
- var enabled=indicatorMode==="cdp",v=enabled?activeCDP():null;
+ var enabled=indicatorMode==="cdp",v=activeCDP(),prior=activePrior();
  $("modeBull").setAttribute("aria-pressed",String(!enabled));$("modeCDP").setAttribute("aria-pressed",String(enabled));
  $("bullValues").hidden=enabled;$("cdpPower").hidden=!enabled;
- $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=!enabled;
+ $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=false;
  ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
+ $("ov").textContent=prior?f(prior.h):"–";$("uv").textContent=prior?f(prior.l):"–";
  $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
+ if(!enabled)$("cdpBasis").textContent=prior?"昨高／昨低基準："+prior.basis_date.replace(/-/g,"/")+(prior.basis_trade_date&&prior.basis_trade_date!==prior.basis_date?"（交易日 "+prior.basis_trade_date+"）":"")+"｜"+prior.source:cdpPending?"前盤高低價讀取中…":v?"前一交易日未確認，暫不顯示昨高／昨低":cdpError?"昨高／昨低暫無資料："+cdpError:"等待前一交易日資料";
  $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；AH／AL 為參考線，不預測漲跌。力道仍為當盤區間位置法 −100～100。":bullLegend;
 }
 async function ensureCDP(){
- if(indicatorMode!=="cdp"||!meta.d)return;
+ if(!meta.d||!series.length)return;
  var key=cdpIdentity();
  if(cdpKey!==key){clearCDP();cdpKey=key}
- if(cdpData||cdpPending||Date.now()-cdpAttempt<90000)return;
+ if((cdpData&&(indicatorMode==="cdp"||activePrior()))||cdpPending||Date.now()-cdpAttempt<90000)return;
  cdpPending=true;cdpAttempt=Date.now();cdpError="";
  var token=++cdpRequest,g=generation,params=new URLSearchParams({code:code,date:meta.d});
  if(meta.contract)params.set("contract",meta.contract);
@@ -1590,7 +1597,7 @@ async function ensureCDP(){
   var response=await fetch("/cdp?"+params.toString(),{cache:"no-store"}),v=await response.json();
   if(g!==generation||token!==cdpRequest||key!==cdpIdentity())return;
   if(v.error)cdpError=v.error;
-  else if(v.code===code&&v.date===meta.d&&v.basis_date<meta.d&&(!meta.contract||v.contract===meta.contract)&&["AH","NH","NL","AL"].every(k=>Number.isFinite(v[k]))&&v.AH>=v.NH&&v.NH>=v.NL&&v.NL>=v.AL)cdpData=v;
+  else if(v.code===code&&v.date===meta.d&&typeof v.basis_date==="string"&&v.basis_date<meta.d&&(!meta.contract||v.contract===meta.contract)&&["AH","NH","NL","AL"].every(k=>Number.isFinite(v[k]))&&v.AH>=v.NH&&v.NH>=v.NL&&v.NL>=v.AL)cdpData=v;
   else cdpError="CDP 日期／數值未通過驗證";
  }catch(e){if(g===generation&&token===cdpRequest&&key===cdpIdentity())cdpError="前盤資料連線失敗"}
  finally{if(g===generation&&token===cdpRequest&&key===cdpIdentity()){cdpPending=false;renderCDP();renderRegime(series.at(-1));draw()}}
@@ -1660,7 +1667,7 @@ function render(p){
  $("px").className="px "+cl+(lc?" "+lc:"");
  $("px").title=lc?(lc==="limit-up"?"漲停":"跌停")+"（"+meta.priceLimits.source+"）":"";
  $("chg").className=cl;$("chg").textContent=isFinite(d)?(d>0?"▲":d<0?"▼":"")+f(Math.abs(d))+"（"+f(d/meta.y*100)+"%）":"";
- $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("ov").textContent=f(p.O);$("uv").textContent=f(p.U);$("pw").textContent=$("cdpPw").textContent=f(p.pw,0);
+ $("sv").textContent=f(p.S);$("wv").textContent=f(p.W);$("pw").textContent=$("cdpPw").textContent=f(p.pw,0);
  $("tm").textContent="資料來源："+(sourceNames[meta.src]||meta.src||"未知")+(meta.histSource&&meta.histSource!==meta.src?"｜走勢："+(sourceNames[meta.histSource]||meta.histSource):"");
  if(meta.d)$("dt").textContent="資料日期："+meta.d.replace(/-/g,"/")+(meta.trade_date?"｜交易日 "+meta.trade_date:"")+(stale?"｜過期／暫停更新":meta.active?"｜依來源更新":meta.src==="taifex_daily"||meta.src==="tpex"?"｜盤後摘要":meta.src==="taifex_ticks"?"｜盤後成交走勢":exactIndexSource(meta.histSource)?"｜官方盤後5秒":"");
  renderRegime(p);
@@ -1698,22 +1705,34 @@ function draw(){
   var cv=$("cv"),dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
   cv.width=W*dpr;cv.height=H*dpr;var g=cv.getContext("2d");g.scale(dpr,dpr);
   g.fillStyle="#000";g.fillRect(0,0,W,H);
-  var L=8,R=64,top=10,h1=Math.round(H*0.64),gap=22,y2=top+h1+gap,h2=H-y2-8,pw=W-L-R;
+  var L=8,R=chartRightMargin(),top=10,h1=Math.round(H*0.64),gap=22,y2=top+h1+gap,h2=H-y2-8,pw=W-L-R;
   function X(s){return L+Math.min(Math.max((s-T0)/(T1-T0),0),1)*pw}
   g.font="11px sans-serif";
   // 上圖座標範圍
   var lo=Infinity,hi=-Infinity;
   series.forEach(function(o){lo=Math.min(lo,o.p,o.W,o.l);hi=Math.max(hi,o.p,o.S,o.h)});
   var fixed=indicatorMode==="cdp"?activeCDP():null;
+  var prior=indicatorMode==="bull"?activePrior():null;
   if(fixed){lo=Math.min(lo,fixed.AL);hi=Math.max(hi,fixed.AH)}
+  if(prior){lo=Math.min(lo,prior.l);hi=Math.max(hi,prior.h)}
   if(meta.y!=null&&isFinite(meta.y)){lo=Math.min(lo,meta.y);hi=Math.max(hi,meta.y)}
   if(!isFinite(lo)){g.fillStyle="#9099ad";g.fillText("等待資料…",L+10,top+20);return}
   var pad=Math.max((hi-lo)*0.06,Math.abs(hi)*0.0001,0.01);lo-=pad;hi+=pad;
   function Y(v){return top+(hi-v)/(hi-lo)*h1}
+  // Keep the two-line labels inside the chart and separate even for equal prices.
+  var refLabels=[];
+  if(indicatorMode==="bull"){
+    if(prior)refLabels.push({name:"昨高",value:prior.h,color:"#f7a64d",dash:true});
+    if(Number.isFinite(meta.y))refLabels.push({name:"昨收",value:meta.y,color:"#ffffff",dash:false});
+    if(prior)refLabels.push({name:"昨低",value:prior.l,color:"#b599f5",dash:true});
+    refLabels.sort((a,b)=>b.value-a.value);
+    refLabels.forEach((a,i)=>{a.y=Y(a.value);a.labelY=Math.max(top+1,Math.min(top+h1-25,a.y-12));if(i)a.labelY=Math.max(a.labelY,refLabels[i-1].labelY+26)});
+    for(var i=refLabels.length-1;i>=0;i--){var cap=top+h1-25-(refLabels.length-1-i)*26;refLabels[i].labelY=Math.min(refLabels[i].labelY,cap)}
+  }
   // 格線
   g.strokeStyle="#5a1414";g.setLineDash([2,4]);g.lineWidth=1;
   for(var i=0;i<=8;i++){var yy=top+h1*i/8;g.beginPath();g.moveTo(L,yy);g.lineTo(L+pw,yy);g.stroke();
-    g.fillStyle=i<4?"#ff4d5a":i>4?"#27c97a":"#e6e9f0";g.fillText(f(hi-(hi-lo)*i/8,0),L+pw+6,yy+4)}
+    g.fillStyle=i<4?"#ff4d5a":i>4?"#27c97a":"#e6e9f0";if(!refLabels.some(a=>yy+4>=a.labelY-2&&yy+4<=a.labelY+26))g.fillText(f(hi-(hi-lo)*i/8,0),L+pw+6,yy+4)}
   (code==="TXFF"?[8.75,10,11,12,13.75]:code==="WTXP&"?[15,18,21,24,27,29]:[9,10,11,12,13]).forEach(function(hh){var xx=X(hh*3600);g.beginPath();g.moveTo(xx,top);g.lineTo(xx,top+h1);g.moveTo(xx,y2);g.lineTo(xx,y2+h2);g.stroke();
     g.fillStyle="#9099ad";g.fillText(fmtT(hh*3600).slice(0,5),hh*3600===T0?xx+2:xx-12,top+h1+14)});
   g.setLineDash([]);
@@ -1732,10 +1751,13 @@ function draw(){
       });g.setLineDash([]);
     }
   }else{
-  line("S","#ff2a2a",true);line("W","#1fbf4a",true);g.setLineDash([4,4]);line("O","#ff5555",true);line("U","#36da77",true);g.setLineDash([]);
-  if(series.length===1){var o1=series[0];g.setLineDash([6,4]);g.lineWidth=1.0;
+  line("S","#ff2a2a",true);line("W","#1fbf4a",true);
+  refLabels.filter(a=>a.dash).forEach(a=>{
+    g.strokeStyle=a.color;g.lineWidth=1.2;g.setLineDash([5,4]);g.beginPath();g.moveTo(L,a.y);g.lineTo(L+pw,a.y);g.stroke();
+  });g.setLineDash([]);
+  if(series.length===1){var o1=series[0];g.setLineDash([]);g.lineWidth=1.0;
     g.strokeStyle="#ff2a2a";g.beginPath();g.moveTo(L,Y(o1.S));g.lineTo(L+pw,Y(o1.S));g.stroke();
-    g.strokeStyle="#1fbf4a";g.beginPath();g.moveTo(L,Y(o1.W));g.lineTo(L+pw,Y(o1.W));g.stroke();g.setLineDash([4,4]);[["O","#ff5555"],["U","#36da77"]].forEach(([k,c])=>{g.strokeStyle=c;g.beginPath();g.moveTo(L,Y(o1[k]));g.lineTo(L+pw,Y(o1[k]));g.stroke()});g.setLineDash([])}
+    g.strokeStyle="#1fbf4a";g.beginPath();g.moveTo(L,Y(o1.W));g.lineTo(L+pw,Y(o1.W));g.stroke();g.setLineDash([])}
   }
   g.strokeStyle="#ffffff";g.lineWidth=1.3;
   if(series.length===1){g.fillStyle="#fff";g.beginPath();g.arc(X(series[0].s),Y(series[0].p),3,0,7);g.fill()}
@@ -1752,6 +1774,12 @@ function draw(){
     g.fillStyle=color;g.fillText(label,bx+4,by+11);
   }
   if(series.length){extreme(true);extreme(false)}
+  // Right-hand labels: prior high/close/low. Leader line if a label is displaced.
+  refLabels.forEach(a=>{
+    g.font="11px sans-serif";g.strokeStyle=a.color;g.lineWidth=.7;g.setLineDash([]);
+    if(Math.abs(a.y-(a.labelY+12))>3){g.beginPath();g.moveTo(L+pw,a.y);g.lineTo(L+pw+4,a.labelY+12);g.stroke()}
+    g.fillStyle=a.color;g.fillText(a.name,L+pw+7,a.labelY+10);g.fillText(f(a.value),L+pw+7,a.labelY+22);
+  });
   g.font="11px sans-serif";
   // 下圖：力道
   var mid=y2+h2/2;
@@ -1765,11 +1793,11 @@ function draw(){
   if(cursor!==null&&series.length){
     var t=T0+Math.max(0,Math.min(1,(cursor-L)/pw))*(T1-T0),p=series.reduce((a,b)=>Math.abs(a.s-t)<=Math.abs(b.s-t)?a:b),x=X(p.s),y=Y(p.p);
     g.strokeStyle="#aaaaaa";g.lineWidth=.8;g.beginPath();g.moveTo(x,top);g.lineTo(x,y2+h2);g.moveTo(L,y);g.lineTo(L+pw,y);g.stroke();
-    var vals=indicatorMode==="cdp"?[fmtT(p.s),"成交 "+f(p.p),...["AH","NH","NL","AL"].map(k=>k+" "+(fixed?f(fixed[k]):"–"))]:[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"超漲 "+f(p.O),"超跌 "+f(p.U)],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=112;
+    var vals=indicatorMode==="cdp"?[fmtT(p.s),"成交 "+f(p.p),...["AH","NH","NL","AL"].map(k=>k+" "+(fixed?f(fixed[k]):"–"))]:[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"昨高 "+(prior?f(prior.h):"–"),"昨低 "+(prior?f(prior.l):"–")],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=112;
     var bx=x<L+pw/2?x+8:x-bw-8;bx=Math.max(L+2,Math.min(bx,L+pw-bw-2));
     var by=y<top+h1/2?top+h1-bh-4:top+4;by=Math.max(top+2,Math.min(by,top+h1-bh-2));
     g.fillStyle="rgba(0,0,0,0.6)";g.fillRect(bx,by,bw,bh);g.strokeStyle="rgba(185,185,185,.65)";g.strokeRect(bx,by,bw,bh);
-    vals.forEach((v,i)=>{g.fillStyle=(indicatorMode==="cdp"?(i===2||i===3):(i===2||i===4))?"#ff8a92":i>=2?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
+    vals.forEach((v,i)=>{g.fillStyle=indicatorMode==="bull"&&i===4?"#f7a64d":indicatorMode==="bull"&&i===5?"#b599f5":(indicatorMode==="cdp"?(i===2||i===3):i===2)?"#ff8a92":i>=2?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
   }
 }
 async function start(selected){
@@ -1786,7 +1814,7 @@ function dismissCrosshair(){if(cursor!==null){cursor=null;draw()}}
 function touchHasChartData(e){
  if(!series.length)return false;
  var rect=cv.getBoundingClientRect(),x=e.clientX-rect.left,y=e.clientY-rect.top;
- var L=8,R=64,top=10,h1=Math.round(cv.clientHeight*.64),y2=top+h1+22,pw=cv.clientWidth-L-R;
+ var L=8,R=chartRightMargin(),top=10,h1=Math.round(cv.clientHeight*.64),y2=top+h1+22,pw=cv.clientWidth-L-R;
  if(pw<=0||x<L||x>L+pw||y<top||y>cv.clientHeight-8||(y>top+h1&&y<y2))return false;
  function X(s){return L+Math.min(1,Math.max(0,(s-T0)/(T1-T0)))*pw}
  return x>=X(series[0].s)-12&&x<=X(series.at(-1).s)+12;
