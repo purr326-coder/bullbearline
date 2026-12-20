@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.11 強弱關價改用昨高昨低）
+"""盤中多空力道監控表（V5.1.12 新增開高／開低標籤）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -301,14 +301,15 @@ def yahoo_hist(code):
                 if h is None or l is None or cl is None:
                     continue
                 lt = t + off
-                rows.append((time.strftime("%Y-%m-%d", time.gmtime(lt)), lt % 86400, h, l, cl))
+                op=num(q["open"][i]) if i<len(q.get("open") or []) else None
+                rows.append((time.strftime("%Y-%m-%d", time.gmtime(lt)), lt % 86400, h, l, cl, op))
             if not rows:
                 continue
             day = rows[-1][0]
             meta = r["meta"]
             return {"symbol": sym, "name": meta.get("shortName") or sym, "date": day, "source": "yahoo",
                     "prev": meta.get("chartPreviousClose") or meta.get("previousClose"),
-                    "bars": [{"s": x[1], "h": x[2], "l": x[3], "c": x[4]} for x in rows if x[0] == day]}
+                    "bars": [{"s": x[1], "h": x[2], "l": x[3], "c": x[4], "o": x[5]} for x in rows if x[0] == day]}
         except Exception as e:
             last = e
     if last:
@@ -338,7 +339,7 @@ def mis_hist(code):
                 px = float(o["c"])
             except Exception:
                 continue
-            bars.append({"s": sec, "h": num(o.get("h")), "l": num(o.get("l")), "c": px})
+            bars.append({"s": sec, "h": num(o.get("h")), "l": num(o.get("l")), "c": px, "o":num(o.get("o"))})
         bars = [b for b in bars if b["h"] is not None and b["l"] is not None]
         if not bars:
             continue
@@ -384,7 +385,9 @@ def cnyes_hist(code):
         except Exception:
             continue
         if h_ is None or l_ is None: continue
-        rows.append((ymd_from_epoch_tw(int(t)), lt % 86400, h_, l_, c_))
+        ops=data.get("o") or []
+        op=num(ops[i]) if i<len(ops) else None
+        rows.append((ymd_from_epoch_tw(int(t)), lt % 86400, h_, l_, c_,op))
     rows = [r for r in rows if 9 * 3600 <= r[1] <= 13 * 3600 + 31 * 60]
     rows.sort(key=lambda r: (r[0], r[1]))
     if not rows:
@@ -402,7 +405,7 @@ def cnyes_hist(code):
     except Exception:
         pass
     return {"symbol": sym, "name": code.strip().upper(), "date": day, "prev": prev, "source": "cnyes",
-            "bars": [{"s": r[1], "h": r[2], "l": r[3], "c": r[4]} for r in rows if r[0] == day]}
+            "bars": [{"s": r[1], "h": r[2], "l": r[3], "c": r[4],"o":r[5]} for r in rows if r[0] == day]}
 
 
 # ---- 櫃買中心 OpenAPI：上櫃日行情、興櫃行情（證交所即時看盤沒有興櫃）----
@@ -532,7 +535,7 @@ def tpex_hist(code):
     d = q["d"]
     if not d:return None
     return {"symbol": "tpex_" + q["c"], "name": q["n"], "cname": q["n"], "mkt": q["mkt"], "source": "tpex",
-            "date": "%s-%s-%s" % (d[:4], d[4:6], d[6:8]), "prev": num(q["y"]),
+            "date": "%s-%s-%s" % (d[:4], d[4:6], d[6:8]), "prev": num(q["y"]),"open":num(q.get("o")),
             "bars": [{"s": 13 * 3600 + 30 * 60, "h": float(q["h"]), "l": float(q["l"]), "c": float(q["z"])}],
             "note": "%s沒有逐筆即時報價與分鐘走勢，改用櫃買中心日行情（高低收）計算強弱關，圖上只有單一時點。" % q["mkt"]}
 
@@ -758,7 +761,7 @@ def wantgoo_hist(code):
             h,l,c=(num(row.get(k)) for k in ("high","low","close"))
             # A close-only series is not valid for strong/weak session extrema.
             if not valid_ohlc(h,l,c):continue
-            day,s=slot;groups.setdefault(day,[]).append({"s":s,"h":h,"l":l,"c":c})
+            day,s=slot;groups.setdefault(day,[]).append({"s":s,"h":h,"l":l,"c":c,"o":num(row.get("open"))})
         except Exception:continue
     if not groups:raise ValueError("玩股網尚未取得完整 OHLC；不以收盤價假造高低")
     day=max(groups); bars=groups[day]
@@ -916,11 +919,40 @@ def history(code):
     h=dict(h);h["cname"]=h.get("cname") or cname(code)
     return h
 
+def history_opening(code,h):
+    bars=h.get("bars") or []
+    if not bars:return None,None
+    src=h.get("source")
+    a=31500 if code=="TXFF" else 54000 if code=="WTXP&" else 32400
+    first=bars[0]
+    # A continuous futures symbol must not be matched against another contract's close.
+    if code in FUTURES and not (h.get("contract") and h.get("trade_date")):
+        return None,None
+    if src in ("taifex_daily","taifex_ticks") and h.get("summary"):
+        q=h["summary"];op,lo,hi=(num(q.get(k)) for k in ("o","l","h"))
+    elif src in ("twse_index5","tpex_index5","tpex"):
+        op=num(h.get("open"));lo=min(b["l"] for b in bars);hi=max(b["h"] for b in bars)
+    elif h.get("opening_verified") and kind(code) in ("tse_index","otc_index"):
+        op=num(h.get("opening"));lo=min(b["l"] for b in bars);hi=max(b["h"] for b in bars)
+        src="mis"
+    elif kind(code)=="stock" and code not in FUTURES and first["s"]==a:
+        op=num(first.get("o"));lo=num(first.get("l"));hi=num(first.get("h"))
+    else:return None,None
+    if op is None or lo is None or hi is None or not all(map(math.isfinite,(op,lo,hi))) or not 0<lo<=op<=hi:
+        return None,None
+    return op,src
+
+def with_opening(code,h):
+    if not h.get("bars"):return h
+    op,src=history_opening(code,h)
+    return {**h,"open":op,"open_source":src}
+
 def quote_from_history(code,h):
     bars=h["bars"]; last=bars[-1];high=max(b["h"] for b in bars);low=min(b["l"] for b in bars)
     if h.get("summary"):
         high=h["summary"]["h"];low=h["summary"]["l"]
-    return {"c":code,"n":h.get("cname") or cname(code) or FUTURES.get(code) or code,"z":fmt_px(h.get("summary",{}).get("c",last["c"])),
+    op,open_src=history_opening(code,h)
+    return {"c":code,"n":h.get("cname") or cname(code) or FUTURES.get(code) or code,"z":fmt_px(h.get("summary",{}).get("c",last["c"])),"o":fmt_px(op),"open_source":open_src,
       "y":fmt_px(h.get("prev")),"h":fmt_px(high),"l":fmt_px(low),"d":h["date"].replace("-",""),"t":hms(h.get("close_snapshot_s",last["s"])%86400),"s":h.get("close_snapshot_s",last["s"]),"last_trade_s":h.get("last_trade_s"),
       "src":h["source"],"contract":h.get("contract"),"trade_date":h.get("trade_date"),"note":h.get("note","")}
 
@@ -1167,7 +1199,8 @@ def cnyes_future_hist(code):
             if not slot:continue
             h,l,c=(num(data[k][i]) for k in ("h","l","c"))
             if not valid_ohlc(h,l,c):continue
-            day,s=slot;groups.setdefault(day,{})[s]={"s":s,"h":h,"l":l,"c":c}
+            ops=data.get("o") or []
+            day,s=slot;groups.setdefault(day,{})[s]={"s":s,"h":h,"l":l,"c":c,"o":num(ops[i]) if i<len(ops) else None}
         except Exception:continue
     if not groups:raise ValueError("鉅亨目前只提供另一盤別")
     day=max(groups);bars=sorted(groups[day].values(),key=lambda b:b["s"])
@@ -1228,7 +1261,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.11","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.12","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
 
@@ -1448,7 +1481,7 @@ class H(BaseHTTPRequestHandler):
                     self._json({"error": note} if q is None else
                                {"msgArray": [q], "note": note, "src": q.get("src", "mis")})
                 elif u.path == "/hist":
-                    self._json(future_history(code) if code in FUTURES else history(code))
+                    self._json(with_opening(code,future_history(code) if code in FUTURES else history(code)))
                 else:
                     self._json(diag_v51(code), indent=1)
             except Exception as e:
@@ -1476,6 +1509,7 @@ input{width:100%;font-size:16px}.searchwrap{position:relative;flex:1;min-width:1
 button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .quoteRow,.levelRow,.levelGroup,.metadata{display:flex;flex-wrap:wrap;align-items:baseline;min-width:0}
 .quoteRow{gap:8px 18px;margin:8px 0}
+.quoteBadges{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:8px;max-width:100%}
 .levelRow{gap:10px 16px;margin:8px 0}
 .levelGroup{gap:8px 14px;max-width:100%}
 .levelGroup .kv,#cdpValues .kv,#cdpPower{white-space:nowrap}
@@ -1512,7 +1546,7 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
 <div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div></div>
 <div class="quoteRow">
  <span class="name" id="nm">–</span><span class="px" id="px">–</span><span id="chg"></span>
- <span class="badge b-no" id="bd">等待資料</span>
+ <span class="quoteBadges" id="quoteBadges"><span class="badge b-no" id="openGap" hidden></span><span class="badge b-no" id="bd">等待資料</span></span>
  <span class="kv" id="cdpPower" hidden>力道 <b id="cdpPw">–</b></span>
 </div>
 <div class="levelRow" id="bullValues">
@@ -1570,6 +1604,30 @@ function activePrior(){
  var v=activeCDP();
  return v&&v.code===code&&v.basis_verified===true&&[v.h,v.l,v.c].every(Number.isFinite)&&v.h>=v.c&&v.c>=v.l?v:null;
 }
+// Remember actual session values once; only a more authoritative source can replace them.
+var gapSourceRank={mis:0,taifex_daily:0,taifex_ticks:0,tpex:0,twse_index5:1,tpex_index5:1,twse:2,cnyes:3,wantgoo:4,yahoo:5};
+function priceValue(v){if(v==null||typeof v==="boolean"||String(v).trim()==="")return null;var n=Number(String(v).replace(/,/g,""));return Number.isFinite(n)&&n>0?n:null}
+function rememberGap(open,openSrc,ref,refSrc){
+ var key=cdpIdentity();
+ if(!meta.d)return;
+ if((code==="TXFF"||code==="WTXP&")&&(!meta.contract||!meta.trade_date))return;
+ if(!meta.gapData||meta.gapData.key!==key)meta.gapData={key:key};
+ var d=meta.gapData,o=priceValue(open),r=priceValue(ref);
+ if(o!==null&&Object.prototype.hasOwnProperty.call(gapSourceRank,openSrc)&&(d.open==null||gapSourceRank[openSrc]<gapSourceRank[d.openSrc])){d.open=o;d.openSrc=openSrc}
+ if(r!==null&&Object.prototype.hasOwnProperty.call(gapSourceRank,refSrc)&&(d.ref==null||gapSourceRank[refSrc]<gapSourceRank[d.refSrc])){d.ref=r;d.refSrc=refSrc}
+}
+function renderOpenGap(){
+ var b=$("openGap"),d=meta.gapData,prior=activePrior();
+ b.hidden=true;b.textContent="";b.title="";
+ if(indicatorMode!=="bull"||!d||d.key!==cdpIdentity()||!d.open)return;
+ var ref=d.ref||(prior&&prior.c);
+ if(!ref)return;
+ var delta=d.open-ref,pct=delta/ref*100,flat=Math.abs(delta)<1e-9;
+ var text=flat?"平開 0.00%":(delta>0?"開高 ":"開低 ")+(Math.abs(pct)<0.005?"<0.01":f(Math.abs(pct)))+"%";
+ b.className="badge "+(flat?"b-mid":delta>0?"b-up":"b-dn");
+ b.textContent=text;b.hidden=false;
+ b.title="開盤 "+f(d.open)+"｜開盤來源："+(sourceNames[d.openSrc]||d.openSrc)+"｜比較基準 "+f(ref)+"（"+(d.ref?"行情昨收／參考價："+(sourceNames[d.refSrc]||d.refSrc):"已核對前盤收盤："+prior.source)+"）";
+}
 function chartRightMargin(){return indicatorMode==="cdp"?64:82}
 function renderCDP(){
  var enabled=indicatorMode==="cdp",v=activeCDP(),prior=activePrior();
@@ -1607,7 +1665,7 @@ $("modeBull").onclick=()=>switchMode("bull");$("modeCDP").onclick=()=>switchMode
 async function request(path,my){var r=await fetch(path+"?code="+encodeURIComponent(my),{cache:"no-store"});return r.json()}
 var sourceNames={mis:"證交所 MIS",twse:"證交所分鐘行情",cnyes:"鉅亨網",cnyes_future:"鉅亨台指期",wantgoo:"玩股網",yahoo:"Yahoo",tpex:"櫃買中心日行情",taifex_daily:"期交所盤後行情",taifex_ticks:"期交所逐筆重建",twse_index5:"證交所官方5秒",tpex_index5:"櫃買中心官方5秒"};
 var historyPoints=[],livePoints=[],stale=false,lastSource="";
-function resetDay(d){clearCDP();series=[];historyPoints=[];livePoints=[];meta.d=d;meta.y=undefined;meta.priceLimits=null;meta.contract=null;meta.trade_date=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
+function resetDay(d){clearCDP();series=[];historyPoints=[];livePoints=[];meta.d=d;meta.gapData=null;meta.y=undefined;meta.priceLimits=null;meta.contract=null;meta.trade_date=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
 function merge(){
  var map=new Map();historyPoints.forEach(p=>map.set(p.s,p));livePoints.forEach(p=>{var b=map.get(p.s);map.set(p.s,b?{...p,h:Math.max(p.h,b.h),l:Math.min(p.l,b.l),bh:Math.max(p.bh,b.bh),bl:Math.min(p.bl,b.bl)}:p)});
  var hi=-Infinity,lo=Infinity;series=Array.from(map.values()).sort((a,b)=>a.s-b.s).map(p=>{
@@ -1631,6 +1689,7 @@ async function loadHist(my,g){try{
  meta.histSource=h.source;meta.histNote=h.note||"";
  historyPoints=h.bars.map(b=>({s:b.s,p:b.c,h:b.h,l:b.l,bh:b.h,bl:b.l,summary:h.source==="taifex_daily"||h.source==="tpex"}));
  if(!livePoints.length||h.bars.at(-1).s>livePoints.at(-1).s){meta.src=h.source;meta.n=h.cname||h.name;meta.contract=h.contract||meta.contract;meta.trade_date=h.trade_date||meta.trade_date;if(h.prev!=null)meta.y=h.prev;stale=false;setMsg(h.note||"")}else if(h.contract){meta.contract=h.contract;meta.trade_date=h.trade_date||meta.trade_date}
+ rememberGap(h.open,h.open_source,h.prev,h.source);
  showNotes();merge();refresh();
  }catch(e){if(g===generation&&!series.length)setMsg("歷史走勢暫時無法取得")}}
 async function live(my,g){try{
@@ -1647,6 +1706,8 @@ async function live(my,g){try{
  if(livePoints.at(-1)?.s===ts)livePoints.pop();livePoints.push(p);
  meta.n=m.n||meta.n;meta.src=m.src;meta.contract=m.contract||meta.contract;meta.trade_date=m.trade_date||meta.trade_date;meta.active=m.active;meta.age=m.age;meta.priceLimits=m.price_limits||null;
  var y=parseFloat(m.y);if(Number.isFinite(y)&&y>0)meta.y=y;
+ var op=priceValue(m.o);if(op!==null&&(op<l||op>h))op=null;
+ rememberGap(op,m.open_source||(m.src==="mis"?"mis":null),m.y,m.src);
  stale=false;meta.quoteNote=j.note||"";showNotes();merge();refresh();
  }catch(e){if(g===generation){stale=true;setMsg("連線失敗，保留舊行情");refresh()}}}
 function showNotes(){setMsg([...new Set([meta.quoteNote,meta.histNote].filter(Boolean).flatMap(x=>x.split("；")).filter(Boolean))].join("；"))}
@@ -1691,10 +1752,12 @@ function classifyRegime(p, mode, fixed, paused){
  return ["b-mid","整理格局"];
 }
 function renderRegime(p){
+ renderOpenGap();
  var fixed=indicatorMode==="cdp"?activeCDP():null;
  var result=classifyRegime(p,indicatorMode,fixed,stale);
  var badge=$("bd");
  badge.hidden=result===null;
+ $("quoteBadges").hidden=badge.hidden&&$("openGap").hidden;
  if(!result){badge.className="badge";badge.textContent="";badge.title="";return}
  var [style,label]=result;
  badge.className="badge "+style;
