@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.15 內建全市場股名快照及連線備援）
+"""盤中多空力道監控表（V5.1.17 行情備援、低成交量股票與 HTTP 穩定性）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -10,7 +10,8 @@
 診斷：開啟 /diag?code=代號，可看到每個來源各自回了什麼、證交所現在是不是在冷卻
 """
 import datetime, math, unicodedata, io, zipfile, csv, tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from contextlib import contextmanager
 from html.parser import HTMLParser
 import json, os, re, sys, time, threading, webbrowser, urllib.request, urllib.error, http.client, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,13 +128,28 @@ def kind(code):
     return "tse_index" if c in TSE_IDX else "otc_index" if c in OTC_IDX else "stock"
 
 
+# The current market is preferred, but never excludes the other venue.
+OTC_PRIORITY = {"7825", "5344"}
+
+def stock_venues(code):
+    return ("otc","tse") if code.upper() in OTC_PRIORITY else ("tse","otc")
+
+@contextmanager
+def bounded_lock(lock, seconds=2):
+    if not lock.acquire(timeout=seconds):
+        raise TimeoutError("資料來源忙碌，改用備援")
+    try:
+        yield
+    finally:
+        lock.release()
+
 def channels(code):
     k, c = kind(code), code.strip().lower()
     if k == "tse_index":
         return "tse_t00.tw"            # 加權指數
     if k == "otc_index":
         return "otc_o00.tw"            # 櫃買指數
-    return "tse_%s.tw|otc_%s.tw" % (c, c)   # 上市、上櫃都試，查到哪個用哪個
+    return "|".join("%s_%s.tw" % (ex,c) for ex in stock_venues(c))   # 上市、上櫃都試，查到哪個用哪個
 
 
 # ---------------------------------------------------------------- 證交所即時看盤（限速＋快取＋退避）
@@ -172,7 +188,7 @@ class Mis:
     def get(self, rel, timeout=4):
         if self.cooling() > 0:
             raise MisCooling("證交所冷卻中")
-        with self.lock:
+        with bounded_lock(self.lock):
             if self.cooling() > 0:                     # 排隊期間別人可能已經失敗
                 raise MisCooling("證交所冷卻中")
             gap = now() - self.last_call
@@ -257,7 +273,7 @@ def mis_quote(code):
     v = q_cache.get(key, QUOTE_TTL)
     if v is not _MISS:
         return v
-    with q_lock:
+    with bounded_lock(q_lock):
         v = q_cache.get(key, QUOTE_TTL)
         if v is not _MISS:
             return v
@@ -284,7 +300,7 @@ def ymd_from_epoch_tw(ts):
 
 def yahoo_hist(code):
     k, c = kind(code), code.strip().upper()
-    syms = ["^TWII"] if k == "tse_index" else ["^TWOII"] if k == "otc_index" else [c + ".TW", c + ".TWO"]
+    syms = ["^TWII"] if k == "tse_index" else ["^TWOII"] if k == "otc_index" else [c + (".TWO" if ex=="otc" else ".TW") for ex in stock_venues(c)]
     last = None
     for sym in syms:
         try:
@@ -322,7 +338,7 @@ def mis_hist(code):
     """證交所即時看盤的當日分鐘收盤價（高低點以每分鐘收盤價推算，和真正的盤中極值可能略有出入）"""
     k, c = kind(code), code.strip().lower()
     pairs = ([("tse", "t00.tw")] if k == "tse_index" else [("otc", "o00.tw")] if k == "otc_index"
-             else [("tse", c + ".tw"), ("otc", c + ".tw")])
+             else [(ex,c+".tw") for ex in stock_venues(c)])
     last = None
     for ex, ch in pairs:
         try:
@@ -495,7 +511,10 @@ def tpex_load():
         tpex_cache["at"] = t
         tpex_cache["status"] = status
         if rows:
-            tpex_cache["rows"] = rows
+            old=tpex_cache["rows"]
+            merged={c:v for c,v in old.items() if v[0] not in {x[0] for x in rows.values()}}
+            merged.update(rows)
+            tpex_cache["rows"] = merged
         return tpex_cache["rows"]
 
 
@@ -3462,7 +3481,7 @@ def display_name(code,*candidates):
 
 def names_status():
     with name_lock:
-        return {**name_state,"version":"5.1.15","count":len(names),"snapshot_count":len(SEED_NAMES),"snapshot_date":SNAPSHOT_DATE,"complete":all(name_state["markets"].get(m,0)>=n for m,n in NAME_MINIMUM.items())}
+        return {**name_state,"version":"5.1.17","count":len(names),"snapshot_count":len(SEED_NAMES),"snapshot_date":SNAPSHOT_DATE,"complete":all(name_state["markets"].get(m,0)>=n for m,n in NAME_MINIMUM.items())}
 
 # ---------------------------------------------------------------- 走勢：組合各來源
 hist_cache = TTLCache()
@@ -3644,6 +3663,64 @@ def wantgoo_hist(code):
         raise ValueError("玩股網缺少期貨開盤分鐘")
     return {"date":day,"bars":bars,"source":"wantgoo","cname":cname(code) or FUTURES.get(code),"prev":None,"note":"玩股網分鐘行情；逐筆延遲未驗證"}
 
+stock_pool=ThreadPoolExecutor(max_workers=8,thread_name_prefix="stock-source")
+stock_slots=threading.BoundedSemaphore(16)
+stock_jobs={}
+stock_jobs_lock=threading.RLock()
+
+def submit_stock_source(code,name,fn,ttl):
+    key=(code,name)
+    with stock_jobs_lock:
+        existing=stock_jobs.get(key)
+        if existing is not None:return existing
+        if not stock_slots.acquire(blocking=False):return None
+        try:
+            job=stock_pool.submit(get_cached_source,code,name,fn,ttl)
+        except Exception:
+            stock_slots.release()
+            raise
+        stock_jobs[key]=job
+        def done(f):
+            with stock_jobs_lock:
+                if stock_jobs.get(key) is f:stock_jobs.pop(key,None)
+                stock_slots.release()
+        job.add_done_callback(done)
+        return job
+
+def stock_history_choice(code):
+    active=active_slot(code)
+    seq=candidates(code)
+    # Parallel independent vendors; a slow or blocked source cannot make every
+    # other source wait. Concurrent queries for the same code share work.
+    jobs={}
+    for i,(name,fn) in enumerate(seq):
+        job=submit_stock_source(code,name,fn,6 if active else 45)
+        if job is not None:jobs[job]=i
+    pending=set(jobs);found=[];deadline=time.monotonic()+9
+    while pending:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:break
+        done,pending=wait(pending,timeout=remaining,return_when=FIRST_COMPLETED)
+        if not done:break
+        for job in done:
+            try:h=job.result()
+            except Exception:continue
+            if not h:continue
+            age=freshness(h["date"],h["bars"][-1]["s"],code)
+            if age is None:continue
+            if active:
+                if h["date"]!=active[0] or h.get("source")=="tpex":continue
+                tier=0 if age<=75 else 1 if age<=MAX_AGE else 2
+                key=(tier,jobs[job],age) if tier<2 else (tier,age,jobs[job])
+            else:key=(-iso_epoch(h["date"],h["bars"][-1]["s"]),jobs[job])
+            found.append((key,h,age))
+        if active and found and min(found,key=lambda x:x[0])[0][:2]==(0,0):break
+    if not found:return None
+    key,h,age=min(found,key=lambda x:x[0])
+    if active and age>MAX_AGE:
+        return {**h,"stale_trade":True,"note":"最近有效成交／分鐘資料距今約 %d 秒，非即時；可能交易稀少或來源延遲"%age}
+    return h
+
 def candidates(code):
     seq=[("twse",mis_hist),("cnyes",cnyes_hist),("wantgoo",wantgoo_hist),("yahoo",yahoo_hist)]
     if kind(code)=="stock":seq.append(("tpex",tpex_hist))
@@ -3785,7 +3862,7 @@ def history(code):
         for date in dates:
             official=official_index5(code,date)
             if official:return official
-    h=choose_history(code,candidates(code))
+    h=stock_history_choice(code) if kind(code)=="stock" else choose_history(code,candidates(code))
     if index_closed and h:
         official=official_index5(code,h["date"])
         if official:return official
@@ -3841,8 +3918,10 @@ def check_quote(code,q):
         if not valid_ohlc(num(q["h"]),num(q["l"]),num(q["z"])):return None
         age=freshness(day,sec,code);active=active_slot(code)
         if age is None:return None
-        if active and (day!=active[0] or age>MAX_AGE or q.get("src") in ("tpex","taifex_daily","taifex_ticks")):return None
-        return {**q,"s":sec,"age":age,"active":bool(active),"d":day.replace("-","")}
+        if active and (day!=active[0] or q.get("src") in ("tpex","taifex_daily","taifex_ticks")):return None
+        stale_trade=bool(active and age>MAX_AGE)
+        if stale_trade and (kind(code)!="stock" or code in FUTURES):return None
+        return {**q,"s":sec,"age":age,"active":bool(active),"stale_trade":stale_trade,"d":day.replace("-","")}
     except Exception:return None
 
 def accept_quote(code,q):
@@ -3930,6 +4009,8 @@ def get_quote(code):
             result=accept_quote(code,p)
             if result:
                 note=p.get("note") or ""
+                if p.get("stale_trade"):
+                    note+="；最近有效行情，非即時；可能交易稀少或資料來源延遲"
                 if active and p["src"]!="mis":note+="；分鐘行情，非逐筆即時"
                 if active:note+="；資料時間距今約 %d 秒（不等於傳輸延遲）"%p["age"]
                 return decorate_price_limits(code,result),note.strip("；")
@@ -4136,9 +4217,9 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.15","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.17","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
-      "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE}
+      "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE,"tpex":tpex_cache.get("status"),"stock_jobs":len(stock_jobs)}
 
 
 # ---------------- V5.1.5: fixed, previous-session CDP ----------------
@@ -4329,19 +4410,40 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _request_log(self, event, detail=""):
+        # Only log the endpoint, not the query string or credentials.
+        route = getattr(self, "_route", "unknown")
+        elapsed = max(0.0, time.monotonic() - getattr(self, "_request_started", time.monotonic()))
+        print("[HTTP] %s route=%s elapsed=%.2fs%s" %
+              (event, route, elapsed, (" "+detail) if detail else ""), flush=True)
+
     def _send(self, body, ctype):
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+            # A browser or proxy has closed this socket. Do not try sending a
+            # second JSON response to the already-disconnected peer.
+            self.close_connection = True
+            self._request_log("CLIENT_DISCONNECTED", type(e).__name__)
+            return
+        if time.monotonic() - getattr(self, "_request_started", time.monotonic()) >= 10:
+            self._request_log("SLOW_RESPONSE")
 
     def _json(self, obj, indent=None):
         self._send(json.dumps(obj, ensure_ascii=False, indent=indent).encode("utf-8"), "application/json; charset=utf-8")
 
     def do_GET(self):
+        self._request_started = time.monotonic()
         u = urlparse(self.path)
+        self._route = u.path if u.path in ("/","/healthz","/names-status","/search","/api","/hist","/diag","/cdp") else "other"
+        if u.path == "/healthz":
+            # Lightweight liveness check: no stock APIs, no data-source locks.
+            self._json({"status":"ok","version":"5.1.17"}); return
         if u.path == "/names-status":
             self._json(names_status()); return
         if u.path == "/search":
@@ -4366,6 +4468,7 @@ class H(BaseHTTPRequestHandler):
                 else:
                     self._json(diag_v51(code), indent=1)
             except Exception as e:
+                self._request_log("REQUEST_ERROR", type(e).__name__)
                 self._json({"error": "%s" % e})
         else:
             self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
@@ -4565,12 +4668,13 @@ async function loadHist(my,g){try{
     historyPoints=[];livePoints=[];meta.quoteNote="";meta.src=h.source;
   }
   if(exactSources.includes(meta.histSource)&&h.source!==meta.histSource)return;
-  if(h.source==="taifex_daily"&&historyPoints.length>1){historyPoints=[];livePoints=[];}
+  if(h.source==="tpex"&&historyPoints.length>1)return;
+ if(h.source==="taifex_daily"&&historyPoints.length>1){historyPoints=[];livePoints=[];}
  var lastHistory=historyPoints.at(-1);
  if(lastHistory&&h.bars.at(-1).s<lastHistory.s)return;
  meta.histSource=h.source;meta.histNote=h.note||"";
  historyPoints=h.bars.map(b=>({s:b.s,p:b.c,h:b.h,l:b.l,bh:b.h,bl:b.l,summary:h.source==="taifex_daily"||h.source==="tpex"}));
- if(!livePoints.length||h.bars.at(-1).s>livePoints.at(-1).s){meta.src=h.source;rememberName(h.cname||h.name);meta.contract=h.contract||meta.contract;meta.trade_date=h.trade_date||meta.trade_date;if(h.prev!=null)meta.y=h.prev;stale=false;setMsg(h.note||"")}else if(h.contract){meta.contract=h.contract;meta.trade_date=h.trade_date||meta.trade_date}
+ if(!livePoints.length||h.bars.at(-1).s>livePoints.at(-1).s){meta.src=h.source;rememberName(h.cname||h.name);meta.contract=h.contract||meta.contract;meta.trade_date=h.trade_date||meta.trade_date;if(h.prev!=null)meta.y=h.prev;stale=!!h.stale_trade;setMsg(h.note||"")}else if(h.contract){meta.contract=h.contract;meta.trade_date=h.trade_date||meta.trade_date}
  rememberGap(h.open,h.open_source,h.prev,h.source);
  showNotes();merge();refresh();
  }catch(e){if(g===generation&&!series.length)setMsg("歷史走勢暫時無法取得")}}
@@ -4590,7 +4694,7 @@ async function live(my,g){try{
  var y=parseFloat(m.y);if(Number.isFinite(y)&&y>0)meta.y=y;
  var op=priceValue(m.o);if(op!==null&&(op<l||op>h))op=null;
  rememberGap(op,m.open_source||(m.src==="mis"?"mis":null),m.y,m.src);
- stale=false;meta.quoteNote=j.note||"";showNotes();merge();refresh();
+ stale=!!m.stale_trade;meta.quoteNote=j.note||"";showNotes();merge();refresh();
  }catch(e){if(g===generation){stale=true;setMsg("連線失敗，保留舊行情");refresh()}}}
 function showNotes(){setMsg([...new Set([meta.quoteNote,meta.histNote].filter(Boolean).flatMap(x=>x.split("；")).filter(Boolean))].join("；"))}
 function refresh(){if(series.length)render(series.at(-1));else renderRegime(null);renderCDP();draw();ensureCDP()}
@@ -4838,7 +4942,7 @@ if __name__ == "__main__":
         print("無法啟動，連接埠 %d 可能已被占用：%s" % (PORT, e))
         sys.exit(1)
     url = "http://127.0.0.1:%d" % PORT
-    print("盤中多空力道監控表已啟動：%s（Ctrl+C 結束）" % (url if not ONLINE else "port %d" % PORT))
+    print("盤中多空力道監控表 V5.1.17 已啟動：%s（Ctrl+C 結束）" % (url if not ONLINE else "port %d" % PORT), flush=True)
     threading.Thread(target=names_worker, daemon=True).start()
     if not ONLINE:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
