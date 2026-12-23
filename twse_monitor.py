@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""盤中多空力道監控表（V5.1.17 行情備援、低成交量股票與 HTTP 穩定性）
+"""盤中多空力道監控表（V5.1.18 快速行情、圖下資訊與 CDP 昨高昨低開關）
 執行：python3 twse_monitor.py   （只用標準函式庫，不需安裝套件）
 瀏覽器會自動開啟 http://127.0.0.1:8765
 
@@ -10,7 +10,7 @@
 診斷：開啟 /diag?code=代號，可看到每個來源各自回了什麼、證交所現在是不是在冷卻
 """
 import datetime, math, unicodedata, io, zipfile, csv, tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED, Future
 from contextlib import contextmanager
 from html.parser import HTMLParser
 import json, os, re, sys, time, threading, webbrowser, urllib.request, urllib.error, http.client, http.cookiejar
@@ -3481,7 +3481,7 @@ def display_name(code,*candidates):
 
 def names_status():
     with name_lock:
-        return {**name_state,"version":"5.1.17","count":len(names),"snapshot_count":len(SEED_NAMES),"snapshot_date":SNAPSHOT_DATE,"complete":all(name_state["markets"].get(m,0)>=n for m,n in NAME_MINIMUM.items())}
+        return {**name_state,"version":"5.1.18","count":len(names),"snapshot_count":len(SEED_NAMES),"snapshot_date":SNAPSHOT_DATE,"complete":all(name_state["markets"].get(m,0)>=n for m,n in NAME_MINIMUM.items())}
 
 # ---------------------------------------------------------------- 走勢：組合各來源
 hist_cache = TTLCache()
@@ -3668,14 +3668,21 @@ stock_slots=threading.BoundedSemaphore(16)
 stock_jobs={}
 stock_jobs_lock=threading.RLock()
 
-def submit_stock_source(code,name,fn,ttl):
+def submit_stock_source(code,name,fn,ttl,raw=False):
     key=(code,name)
+    if not raw:
+        with source_lock:
+            cached=source_cache.get(key,ttl)
+        if cached is not _MISS:
+            job=Future()
+            job.set_result(cached)
+            return job
     with stock_jobs_lock:
         existing=stock_jobs.get(key)
         if existing is not None:return existing
         if not stock_slots.acquire(blocking=False):return None
         try:
-            job=stock_pool.submit(get_cached_source,code,name,fn,ttl)
+            job=stock_pool.submit(fn,code) if raw else stock_pool.submit(get_cached_source,code,name,fn,ttl)
         except Exception:
             stock_slots.release()
             raise
@@ -3694,11 +3701,16 @@ def stock_history_choice(code):
     # other source wait. Concurrent queries for the same code share work.
     jobs={}
     for i,(name,fn) in enumerate(seq):
+        if active and name=="tpex":continue  # daily close is never a live quote
         job=submit_stock_source(code,name,fn,6 if active else 45)
         if job is not None:jobs[job]=i
     pending=set(jobs);found=[];deadline=time.monotonic()+9
+    dt=datetime.datetime.fromtimestamp(now(),TZ)
+    expected=dt.date() if dt.hour*60+dt.minute>=810 else dt.date()-datetime.timedelta(days=1)
+    while expected.weekday()>=5:expected-=datetime.timedelta(days=1)
+    grace=None
     while pending:
-        remaining=deadline-time.monotonic()
+        remaining=min(deadline,grace if grace is not None else deadline)-time.monotonic()
         if remaining<=0:break
         done,pending=wait(pending,timeout=remaining,return_when=FIRST_COMPLETED)
         if not done:break
@@ -3714,7 +3726,15 @@ def stock_history_choice(code):
                 key=(tier,jobs[job],age) if tier<2 else (tier,age,jobs[job])
             else:key=(-iso_epoch(h["date"],h["bars"][-1]["s"]),jobs[job])
             found.append((key,h,age))
-        if active and found and min(found,key=lambda x:x[0])[0][:2]==(0,0):break
+        if found:
+            best_key,best_h,best_age=min(found,key=lambda x:x[0])
+            if active and best_key[:2]==(0,0):break
+            # A full current-session minute series or fresh intraday result
+            # does not need to wait for a blocked/slow backup.
+            ready=(active and best_key[0]==0) or (not active and
+                best_h["date"]==expected.isoformat() and best_h["bars"][-1]["s"]>=48600
+                and best_h.get("source")!="tpex")
+            if ready and grace is None:grace=time.monotonic()+0.4
     if not found:return None
     key,h,age=min(found,key=lambda x:x[0])
     if active and age>MAX_AGE:
@@ -3869,6 +3889,7 @@ def history(code):
     if not h:return {"error":"無可用行情（盤中最多允許5分鐘，日行情不充作即時）"}
     h=repair_index_opening(code,h)
     h=dict(h);h["cname"]=h.get("cname") or cname(code)
+    h["active"]=bool(active_slot(code))
     return h
 
 def history_opening(code,h):
@@ -3970,38 +3991,59 @@ def parse_twse_limits(raw,date):
     return {str(r[ic]).strip().upper():valid_price_limits(r[iu],r[iw],"證交所股價升降幅度",date)
             for r in raw["data"]}
 
+limit_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="price-limits")
+limit_pending=set()
+
+def refresh_limit_report(date):
+    try:
+        url="https://www.twse.com.tw/rwd/zh/variation/TWT84U?"+urlencode({"date":date,"response":"json","selectType":"ALLBUT0999"})
+        rows=parse_twse_limits(http_json(url,timeout=5),date)
+    except Exception:rows=None
+    with limit_lock:
+        limit_report_cache[date]=(now(),rows)
+        limit_pending.discard(date)
+        while len(limit_report_cache)>4:limit_report_cache.pop(next(iter(limit_report_cache)))
+
 def official_price_limits(code,date):
     if code in FUTURES or kind(code)!="stock" or not date:return None
     key=(code.upper(),date)
     with limit_lock:
         if key in limit_cache:return limit_cache[key]
         hit=limit_report_cache.get(date)
-        if not hit or now()-hit[0]>(21600 if hit[1] is not None else 180):
-            try:
-                url="https://www.twse.com.tw/rwd/zh/variation/TWT84U?"+urlencode({"date":date,"response":"json","selectType":"ALLBUT0999"})
-                rows=parse_twse_limits(http_json(url,timeout=5),date)
-            except Exception:rows=None
-            limit_report_cache[date]=(now(),rows)
-            while len(limit_report_cache)>4:limit_report_cache.pop(next(iter(limit_report_cache)))
-        else:rows=hit[1]
+        if (not hit or now()-hit[0]>(21600 if hit[1] is not None else 180)) and date not in limit_pending and len(limit_pending)<4:
+            limit_pending.add(date)
+            try:limit_pool.submit(refresh_limit_report,date)
+            except Exception:limit_pending.discard(date)
+        rows=hit[1] if hit else None
         return rows.get(code.upper()) if rows else None
 
 def decorate_price_limits(code,q):
-    # Official MIS quote has priority; cached bounds must belong to this quote date.
     if not q:return q
-    bounds=official_price_limits(code,q.get("d"))
-    return {**q,"price_limits":bounds}
+    return {**q,"price_limits":official_price_limits(code,q.get("d"))}
 
 
 def get_quote(code):
     active=active_slot(code); q=None; reasons=[]
-    try:q=check_quote(code,mis_quote(code))
-    except Exception as e:reasons.append("證交所："+short(e))
+    mis_job=None
+    if kind(code)=="stock":
+        try:
+            cached=q_cache.get(code.strip().lower(),QUOTE_TTL)
+            if cached is not _MISS:q=check_quote(code,cached)
+            else:mis_job=submit_stock_source(code,"mis_quote",mis_quote,0,raw=True)
+        except Exception as e:reasons.append("證交所："+short(e))
+    else:
+        try:q=check_quote(code,mis_quote(code))
+        except Exception as e:reasons.append("證交所："+short(e))
     if q and active and q["age"]<=30:
         result=accept_quote(code,q)
         if result:return decorate_price_limits(code,result),""
     h=history(code)
     q2=check_quote(code,quote_from_history(code,h)) if h.get("bars") else None
+    if mis_job is not None:
+        try:
+            if mis_job.done() or not q2:
+                q=check_quote(code,mis_job.result(timeout=0.5))
+        except Exception as e:reasons.append("證交所："+short(e))
     if q and (not q2 or q["age"]<=q2["age"]+5): options=[q,q2]
     else:options=[q2,q]
     for p in options:
@@ -4014,6 +4056,13 @@ def get_quote(code):
                 if active and p["src"]!="mis":note+="；分鐘行情，非逐筆即時"
                 if active:note+="；資料時間距今約 %d 秒（不等於傳輸延遲）"%p["age"]
                 return decorate_price_limits(code,result),note.strip("；")
+    if kind(code)=="stock":
+        with source_lock:prior=accepted.get(code)
+        fallback=check_quote(code,prior)
+        if fallback and (not active or not fallback.get("stale_trade")):
+            note="保留已驗證行情；資料來源尚未提供更新"
+            if active:note+="；資料時間距今約 %d 秒（不等於傳輸延遲）"%fallback["age"]
+            return decorate_price_limits(code,fallback),note
     return None,"；".join(reasons+["行情暫不可用或已過期／早於目前行情；保留舊圖，非即時"])
 
 class TableRows(HTMLParser):
@@ -4217,7 +4266,7 @@ def future_quote(code):
 def diag_v51(code):
     h=future_history(code) if code in FUTURES else history(code)
     q,n=future_quote(code) if code in FUTURES else get_quote(code)
-    return {"version":"5.1.17","code":code,"quote":q,"note":n,"history":_brief(h),
+    return {"version":"5.1.18","code":code,"quote":q,"note":n,"history":_brief(h),
       "providers":{k[1]:v for k,v in provider_status.copy().items() if k[0]==code},
       "MIS":{"cooling":mis.cooling(),"last_error":mis.last_err},"max_age":MAX_AGE,"tpex":tpex_cache.get("status"),"stock_jobs":len(stock_jobs)}
 
@@ -4443,7 +4492,7 @@ class H(BaseHTTPRequestHandler):
         self._route = u.path if u.path in ("/","/healthz","/names-status","/search","/api","/hist","/diag","/cdp") else "other"
         if u.path == "/healthz":
             # Lightweight liveness check: no stock APIs, no data-source locks.
-            self._json({"status":"ok","version":"5.1.17"}); return
+            self._json({"status":"ok","version":"5.1.18"}); return
         if u.path == "/names-status":
             self._json(names_status()); return
         if u.path == "/search":
@@ -4498,7 +4547,9 @@ button{background:#2f5fd0;border-color:#2f5fd0;cursor:pointer}
 .levelGroup{gap:8px 14px;max-width:100%}
 .levelGroup .kv,#cdpValues .kv,#cdpPower{white-space:nowrap}
 .extraLevels{border-left:1px solid #626875;padding-left:16px}
-.metadata{gap:4px 14px;margin:4px 0}
+.metadata{gap:4px;margin:10px 0 4px;flex-direction:column;align-items:flex-start}
+#cdpPriorToggle{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+#cdpShowPrior{width:16px;height:16px;margin:0;accent-color:#2f5fd0}
 .metadata #tm{overflow-wrap:anywhere}
 #cdpBasis{overflow-wrap:anywhere}
 .name{font-size:20px;font-weight:700}
@@ -4528,7 +4579,7 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
  <button id="go">查詢</button>
  <span class="kv">0000 加權｜OTC 櫃買｜TXFF 日盤｜WTXP&amp; 夜盤</span>
 </div>
-<div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div></div>
+<div class="modebar"><div class="modepill" role="group" aria-label="指標切換"><button type="button" id="modeBull" aria-pressed="true">強弱關價</button><button type="button" id="modeCDP" aria-pressed="false">CDP</button></div><label id="cdpPriorToggle" class="kv" hidden><input type="checkbox" id="cdpShowPrior"> 顯示昨高／昨低</label></div>
 <div class="quoteRow">
  <span class="name" id="nm">–</span><span class="px" id="px">–</span><span id="chg"></span>
  <span class="quoteBadges" id="quoteBadges"><span class="badge b-no" id="openGap" hidden></span><span class="badge b-no" id="bd">等待資料</span></span>
@@ -4551,13 +4602,13 @@ canvas{touch-action:pan-y;width:100%;height:560px;display:block;background:#000;
  <span class="kv">NL <b class="dn" id="cdpNL">–</b></span>
  <span class="kv">AL <b class="dn" id="cdpAL">–</b></span>
 </div>
+<canvas id="cv"></canvas>
 <div class="metadata">
  <div class="dtl" id="dt">資料日期：讀取中…</div>
  <span class="kv" id="tm"></span>
 </div>
 <div id="cdpBasis" hidden></div>
 <div class="msg" id="msg" style="color:#ffb454"></div>
-<canvas id="cv"></canvas>
 <div class="msg" id="legend">紅實線＝強關 0.618；綠實線＝弱關 0.382；橘虛線＝昨高；紫虛線＝昨低（前一交易日，期貨為同契約同盤別）。白線為成交走勢及昨收（如可取得）。柱狀為區間位置法 −100～100。高低點僅以有效成交及 OHLC 標示；若只有盤中累計極值而無成交時間，標示於側邊。分鐘行情與逐筆行情不同；過期報價不更新。</div>
 </div>
 <script>
@@ -4613,17 +4664,22 @@ function renderOpenGap(){
  b.textContent=text;b.hidden=false;
  b.title="開盤 "+f(d.open)+"｜開盤來源："+(sourceNames[d.openSrc]||d.openSrc)+"｜比較基準 "+f(ref)+"（"+(d.ref?"行情昨收／參考價："+(sourceNames[d.refSrc]||d.refSrc):"已核對前盤收盤："+prior.source)+"）";
 }
-function chartRightMargin(){return indicatorMode==="cdp"?64:82}
+var cdpShowPrior=false;
+$("cdpShowPrior").addEventListener("change",function(){cdpShowPrior=this.checked;draw()});
+function chartRightMargin(){return indicatorMode==="cdp"&&!cdpShowPrior?64:82}
 function renderCDP(){
  var enabled=indicatorMode==="cdp",v=activeCDP(),prior=activePrior();
  $("modeBull").setAttribute("aria-pressed",String(!enabled));$("modeCDP").setAttribute("aria-pressed",String(enabled));
  $("bullValues").hidden=enabled;$("cdpPower").hidden=!enabled;
  $("cdpValues").hidden=!enabled;$("cdpBasis").hidden=false;
+ $("cdpPriorToggle").hidden=!enabled;
+ $("cdpShowPrior").checked=cdpShowPrior;
+ $("cdpShowPrior").title=prior?"顯示已核對之昨高與昨低":"尚無已核對昨高／昨低資料";
  ["AH","NH","NL","AL"].forEach(k=>$("cdp"+k).textContent=v?f(v[k]):"–");
  $("ov").textContent=prior?f(prior.h):"–";$("uv").textContent=prior?f(prior.l):"–";
  $("cdpBasis").textContent=v?"CDP基準："+v.basis_date.replace(/-/g,"/")+(v.basis_trade_date&&v.basis_trade_date!==v.basis_date?"（交易日 "+v.basis_trade_date+"）":"")+"｜"+v.source:cdpPending?"CDP 前盤資料讀取中…":cdpError?"CDP 暫無資料："+cdpError:"等待前一交易日資料";
  if(!enabled)$("cdpBasis").textContent=prior?"昨高／昨低基準："+prior.basis_date.replace(/-/g,"/")+(prior.basis_trade_date&&prior.basis_trade_date!==prior.basis_date?"（交易日 "+prior.basis_trade_date+"）":"")+"｜"+prior.source:cdpPending?"前盤高低價讀取中…":v?"前一交易日未確認，暫不顯示昨高／昨低":cdpError?"昨高／昨低暫無資料："+cdpError:"等待前一交易日資料";
- $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；AH／AL 為參考線，不預測漲跌。力道仍為當盤區間位置法 −100～100。":bullLegend;
+ $("legend").textContent=enabled?"CDP：前一交易日高低收固定計算；AH／AL 虛線，NH／NL 實線。期貨採同契約同盤別前一交易日。白線為成交走勢及昨收（如可取得）；AH／AL 為參考線，不預測漲跌。勾選可顯示昨高（橘虛線）及昨低（紫虛線）。力道仍為當盤區間位置法 −100～100。":bullLegend;
 }
 async function ensureCDP(){
  if(!meta.d||!series.length)return;
@@ -4647,7 +4703,13 @@ async function ensureCDP(){
 }
 function switchMode(mode){indicatorMode=mode;renderCDP();refresh()}
 $("modeBull").onclick=()=>switchMode("bull");$("modeCDP").onclick=()=>switchMode("cdp");
-async function request(path,my){var r=await fetch(path+"?code="+encodeURIComponent(my),{cache:"no-store"});return r.json()}
+var marketRequests=new Set();
+async function request(path,my){
+ var controller=new AbortController();marketRequests.add(controller);
+ var timeout=setTimeout(()=>controller.abort(),(my==="TXFF"||my==="WTXP&"||my==="0000"||my==="OTC")?45000:15000);
+ try{var r=await fetch(path+"?code="+encodeURIComponent(my),{cache:"no-store",signal:controller.signal});if(!r.ok)throw Error("HTTP "+r.status);return await r.json()}
+ finally{clearTimeout(timeout);marketRequests.delete(controller)}
+}
 var sourceNames={mis:"證交所 MIS",twse:"證交所分鐘行情",cnyes:"鉅亨網",cnyes_future:"鉅亨台指期",wantgoo:"玩股網",yahoo:"Yahoo",tpex:"櫃買中心日行情",taifex_daily:"期交所盤後行情",taifex_ticks:"期交所逐筆重建",twse_index5:"證交所官方5秒",tpex_index5:"櫃買中心官方5秒"};
 var historyPoints=[],livePoints=[],stale=false,lastSource="";
 function resetDay(d){clearCDP();series=[];historyPoints=[];livePoints=[];meta.d=d;meta.gapData=null;meta.y=undefined;meta.priceLimits=null;meta.contract=null;meta.trade_date=null;meta.histSource=null;meta.histNote="";meta.quoteNote="";cursor=null;stale=false}
@@ -4658,7 +4720,7 @@ function merge(){
  });
 }
 async function loadHist(my,g){try{
- var h=await request("/hist",my);if(g!==generation||h.error||!h.bars.length)return;
+ var h=await request("/hist",my);if(g!==generation)return;if(h.error||!h.bars||!h.bars.length){if(!series.length)setMsg(h.error||"等待有效歷史行情");return;}
  if(meta.d&&h.date<meta.d)return;
  if(meta.d!==h.date)resetDay(h.date);
  if(meta.contract&&h.contract&&meta.contract!==h.contract)return;
@@ -4673,6 +4735,7 @@ async function loadHist(my,g){try{
  var lastHistory=historyPoints.at(-1);
  if(lastHistory&&h.bars.at(-1).s<lastHistory.s)return;
  meta.histSource=h.source;meta.histNote=h.note||"";
+ if(!livePoints.length)meta.active=!!h.active;
  historyPoints=h.bars.map(b=>({s:b.s,p:b.c,h:b.h,l:b.l,bh:b.h,bl:b.l,summary:h.source==="taifex_daily"||h.source==="tpex"}));
  if(!livePoints.length||h.bars.at(-1).s>livePoints.at(-1).s){meta.src=h.source;rememberName(h.cname||h.name);meta.contract=h.contract||meta.contract;meta.trade_date=h.trade_date||meta.trade_date;if(h.prev!=null)meta.y=h.prev;stale=!!h.stale_trade;setMsg(h.note||"")}else if(h.contract){meta.contract=h.contract;meta.trade_date=h.trade_date||meta.trade_date}
  rememberGap(h.open,h.open_source,h.prev,h.source);
@@ -4766,7 +4829,7 @@ function draw(){
   var lo=Infinity,hi=-Infinity;
   series.forEach(function(o){lo=Math.min(lo,o.p,o.W,o.l);hi=Math.max(hi,o.p,o.S,o.h)});
   var fixed=indicatorMode==="cdp"?activeCDP():null;
-  var prior=indicatorMode==="bull"?activePrior():null;
+  var prior=(indicatorMode==="bull"||cdpShowPrior)?activePrior():null;
   if(fixed){lo=Math.min(lo,fixed.AL);hi=Math.max(hi,fixed.AH)}
   if(prior){lo=Math.min(lo,prior.l);hi=Math.max(hi,prior.h)}
   if(meta.y!=null&&isFinite(meta.y)){lo=Math.min(lo,meta.y);hi=Math.max(hi,meta.y)}
@@ -4775,7 +4838,7 @@ function draw(){
   function Y(v){return top+(hi-v)/(hi-lo)*h1}
   // Keep the two-line labels inside the chart and separate even for equal prices.
   var refLabels=[];
-  if(indicatorMode==="bull"){
+  if(indicatorMode==="bull"||cdpShowPrior){
     if(prior)refLabels.push({name:"昨高",value:prior.h,color:"#f7a64d",dash:true});
     if(Number.isFinite(meta.y))refLabels.push({name:"昨收",value:meta.y,color:"#ffffff",dash:false});
     if(prior)refLabels.push({name:"昨低",value:prior.l,color:"#b599f5",dash:true});
@@ -4806,13 +4869,13 @@ function draw(){
     }
   }else{
   line("S","#ff2a2a",true);line("W","#1fbf4a",true);
-  refLabels.filter(a=>a.dash).forEach(a=>{
-    g.strokeStyle=a.color;g.lineWidth=1.2;g.setLineDash([5,4]);g.beginPath();g.moveTo(L,a.y);g.lineTo(L+pw,a.y);g.stroke();
-  });g.setLineDash([]);
   if(series.length===1){var o1=series[0];g.setLineDash([]);g.lineWidth=1.0;
     g.strokeStyle="#ff2a2a";g.beginPath();g.moveTo(L,Y(o1.S));g.lineTo(L+pw,Y(o1.S));g.stroke();
     g.strokeStyle="#1fbf4a";g.beginPath();g.moveTo(L,Y(o1.W));g.lineTo(L+pw,Y(o1.W));g.stroke();g.setLineDash([])}
   }
+  refLabels.filter(a=>a.dash).forEach(a=>{
+    g.strokeStyle=a.color;g.lineWidth=1.2;g.setLineDash([5,4]);g.beginPath();g.moveTo(L,a.y);g.lineTo(L+pw,a.y);g.stroke();
+  });g.setLineDash([]);
   g.strokeStyle="#ffffff";g.lineWidth=1.3;
   if(series.length===1){g.fillStyle="#fff";g.beginPath();g.arc(X(series[0].s),Y(series[0].p),3,0,7);g.fill()}
   else line("p","#ffffff",false);
@@ -4847,15 +4910,15 @@ function draw(){
   if(cursor!==null&&series.length){
     var t=T0+Math.max(0,Math.min(1,(cursor-L)/pw))*(T1-T0),p=series.reduce((a,b)=>Math.abs(a.s-t)<=Math.abs(b.s-t)?a:b),x=X(p.s),y=Y(p.p);
     g.strokeStyle="#aaaaaa";g.lineWidth=.8;g.beginPath();g.moveTo(x,top);g.lineTo(x,y2+h2);g.moveTo(L,y);g.lineTo(L+pw,y);g.stroke();
-    var vals=indicatorMode==="cdp"?[fmtT(p.s),"成交 "+f(p.p),...["AH","NH","NL","AL"].map(k=>k+" "+(fixed?f(fixed[k]):"–"))]:[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"昨高 "+(prior?f(prior.h):"–"),"昨低 "+(prior?f(prior.l):"–")],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=112;
+    var vals=indicatorMode==="cdp"?[fmtT(p.s),"成交 "+f(p.p),...["AH","NH","NL","AL"].map(k=>k+" "+(fixed?f(fixed[k]):"–")),...(cdpShowPrior?["昨高 "+(prior?f(prior.h):"–"),"昨低 "+(prior?f(prior.l):"–")]:[])]:[fmtT(p.s),"成交 "+f(p.p),"強關 "+f(p.S),"弱關 "+f(p.W),"昨高 "+(prior?f(prior.h):"–"),"昨低 "+(prior?f(prior.l):"–")],bw=Math.min(pw-4,Math.max(130,...vals.map(v=>g.measureText(v).width+16))),bh=Math.max(112,vals.length*17+8);
     var bx=x<L+pw/2?x+8:x-bw-8;bx=Math.max(L+2,Math.min(bx,L+pw-bw-2));
     var by=y<top+h1/2?top+h1-bh-4:top+4;by=Math.max(top+2,Math.min(by,top+h1-bh-2));
     g.fillStyle="rgba(0,0,0,0.6)";g.fillRect(bx,by,bw,bh);g.strokeStyle="rgba(185,185,185,.65)";g.strokeRect(bx,by,bw,bh);
-    vals.forEach((v,i)=>{g.fillStyle=indicatorMode==="bull"&&i===4?"#f7a64d":indicatorMode==="bull"&&i===5?"#b599f5":(indicatorMode==="cdp"?(i===2||i===3):i===2)?"#ff8a92":i>=2?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
+    vals.forEach((v,i)=>{g.fillStyle=v.startsWith("昨高")?"#f7a64d":v.startsWith("昨低")?"#b599f5":(indicatorMode==="cdp"?(i===2||i===3):i===2)?"#ff8a92":i>=2?"#8af0c0":"#ffffff";g.fillText(v,bx+7,by+15+i*17)});
   }
 }
 async function start(selected,selectedName){
- var g=++generation;clearTimeout(timer);clearCDP();code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};rememberName(selectedName);
+ var g=++generation;marketRequests.forEach(c=>c.abort());marketRequests.clear();clearTimeout(timer);clearCDP();code=(selected||$("code").value.trim()||"0000").toUpperCase();T0=code==="TXFF"?31500:code==="WTXP&"?54000:32400;T1=code==="TXFF"?49500:code==="WTXP&"?104400:48600;var my=code;series=[];raw=[];historyPoints=[];livePoints=[];stale=false;cursor=null;meta={c:my};rememberName(selectedName);
  ["px","sv","wv","ov","uv","pw","cdpPw"].forEach(i=>$(i).textContent="–");$("px").className="px";$("px").title="";$("chg").textContent="";$("tm").textContent="";renderRegime(null);$("nm").textContent=[meta.n,my].filter(Boolean).join(" ")+"｜讀取中…";$("dt").textContent="資料日期：讀取中…";setMsg("");renderCDP();draw();
  var ticks=0;async function poll(){await live(my,g);if(g===generation){if(++ticks%6===0)loadHist(my,g);timer=setTimeout(poll,+$("iv").value)}}
  poll();loadHist(my,g);
@@ -4942,7 +5005,7 @@ if __name__ == "__main__":
         print("無法啟動，連接埠 %d 可能已被占用：%s" % (PORT, e))
         sys.exit(1)
     url = "http://127.0.0.1:%d" % PORT
-    print("盤中多空力道監控表 V5.1.17 已啟動：%s（Ctrl+C 結束）" % (url if not ONLINE else "port %d" % PORT), flush=True)
+    print("盤中多空力道監控表 V5.1.18 已啟動：%s（Ctrl+C 結束）" % (url if not ONLINE else "port %d" % PORT), flush=True)
     threading.Thread(target=names_worker, daemon=True).start()
     if not ONLINE:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
